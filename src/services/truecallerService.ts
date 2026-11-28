@@ -12,9 +12,113 @@ import { Transaction } from '../types';
 import { ALL_NEW_REGISTERED_ENTRIES } from '../lib/additionalAccountsData';
 import { getCanonicalCbeRegisteredAccounts } from '../lib/cbeAccountRegistrySync';
 import { generateCbeTxId } from '../lib/mockData';
+import { calculateCbeFee } from '../lib/cbeTariff';
 import { PushNotificationService } from './pushNotificationService';
 import { CrossAppSyncService } from './crossAppSyncService';
 import { SubAppInstallService } from './subAppInstallService';
+
+function lookupLiveBankBalance(accountNumber?: string | null): number | undefined {
+  const cleanAcc = String(accountNumber || '').replace(/\D/g, '');
+  if (!cleanAcc || typeof window === 'undefined') return undefined;
+  try {
+    const rawAccs = localStorage.getItem('tana_accounts');
+    if (rawAccs) {
+      const accs = JSON.parse(rawAccs);
+      if (Array.isArray(accs)) {
+        const hit = accs.find(
+          (a: any) => String(a?.accountNumber || '').replace(/\D/g, '') === cleanAcc
+        );
+        if (hit && typeof hit.balance === 'number' && !Number.isNaN(hit.balance)) {
+          return Number(hit.balance);
+        }
+      }
+    }
+    const rawUsers = localStorage.getItem('tana_users');
+    if (rawUsers) {
+      const users = JSON.parse(rawUsers);
+      if (Array.isArray(users)) {
+        const hit = users.find(
+          (u: any) => String(u?.accountNumber || '').replace(/\D/g, '') === cleanAcc
+        );
+        if (hit && typeof hit.balance === 'number' && !Number.isNaN(hit.balance)) {
+          return Number(hit.balance);
+        }
+      }
+    }
+  } catch {}
+  return undefined;
+}
+
+function lookupRecordedSmsForTx(
+  txRef: string,
+  role: 'sender' | 'receiver',
+  accountNumber?: string
+): {
+  balance?: number;
+  serviceCharge?: number;
+  vat?: number;
+  disasterRecovery?: number;
+  totalDebited?: number;
+} | null {
+  if (!txRef || typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem('bank_sms_messages_v6');
+    if (!raw) return null;
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return null;
+    const cleanAcc = String(accountNumber || '').replace(/\D/g, '');
+    const hit =
+      list.find(
+        (m: any) =>
+          m?.transactionId === txRef &&
+          m?.role === role &&
+          (!cleanAcc || String(m?.accountNumber || '').replace(/\D/g, '') === cleanAcc)
+      ) ||
+      list.find((m: any) => m?.transactionId === txRef && m?.role === role);
+    if (!hit) return null;
+    return {
+      balance: typeof hit.balance === 'number' && !Number.isNaN(hit.balance) ? hit.balance : undefined,
+      serviceCharge: typeof hit.serviceCharge === 'number' ? hit.serviceCharge : undefined,
+      vat: typeof hit.vat === 'number' ? hit.vat : undefined,
+      disasterRecovery: typeof hit.disasterRecovery === 'number' ? hit.disasterRecovery : undefined,
+      totalDebited: typeof hit.totalDebited === 'number' ? hit.totalDebited : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildAuthenticCbeDebitSmsText(params: {
+  holderName: string;
+  amount: number;
+  maskedAccount: string;
+  serviceCharge: number;
+  vat: number;
+  disasterRecovery: number;
+  totalDebited: number;
+  balanceAfter: number;
+  receiptCode: string;
+}): string {
+  const cleanName =
+    params.holderName
+      .replace(/\s*\(Admin\)/i, '')
+      .replace(/\s*\(User [XY]\)/i, '')
+      .trim() || 'Leykun Jemaneh Ylma';
+  const amtStr =
+    params.amount % 1 === 0 ? `${params.amount.toFixed(1)}.` : `${params.amount.toFixed(2)}.`;
+  const scStr = Number(params.serviceCharge || 0).toFixed(2);
+  const vatStr = Number(params.vat || 0).toFixed(2);
+  const drStr = Number(params.disasterRecovery || 0).toFixed(2);
+  const totStr = Number(params.totalDebited || params.amount).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const balStr = Number(params.balanceAfter || 0).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return `Dear ${cleanName} A debit transaction of ETB ${amtStr} has occurred on your account ${params.maskedAccount}. Service charge of ETB ${scStr} and VAT(15%) of ETB${vatStr} and Disaster Recovery(5%) of ${drStr} with total of ETB${totStr} .Your current balance is ETB${balStr}. Thanks for Banking with CBE.\nhttps://mbreceipt.cbe.com.et/v2-hfHCxG${params.receiptCode} for feedback:\nhttps://forms.gle/kGNGQpG3mQCCk3iD6`;
+}
 
 const STORAGE_TC_ACCOUNTS_KEY = 'tc_sim_accounts_v2';
 const STORAGE_TC_ALERTS_KEY = 'tc_sim_alerts_v2';
@@ -787,12 +891,24 @@ export const TruecallerService = {
     // Find account in registry to get actual current/previous balance
     const accounts = this.getAccounts();
     const targetIdx = accounts.findIndex(a => a.id === account.id || a.accountNumber === account.accountNumber);
-    const prevBalance = targetIdx !== -1 ? (accounts[targetIdx].balance ?? 0) : (account.balance ?? 0);
+    const liveBankBal = lookupLiveBankBalance(account.accountNumber);
+    const prevBalance =
+      liveBankBal !== undefined
+        ? liveBankBal
+        : targetIdx !== -1
+          ? (accounts[targetIdx].balance ?? 0)
+          : (account.balance ?? 0);
+
+    const feeInfo = role === 'sender' ? calculateCbeFee(amount, 'transfer', false) : calculateCbeFee(amount, 'receive', false);
+    const serviceCharge = feeInfo.serviceCharge;
+    const vat = feeInfo.vat;
+    const disasterRecovery = feeInfo.disasterRecovery;
+    const totalDebited = role === 'sender' ? feeInfo.totalDebited : amount;
     
     // Exact user requirement: "When user receive the available balance is the previous balance plus the the current received balance."
     const newBalance = role === 'receiver'
-      ? prevBalance + amount
-      : Math.max(0, prevBalance - amount);
+      ? Number((prevBalance + amount).toFixed(2))
+      : Number(Math.max(0, prevBalance - totalDebited).toFixed(2));
 
     // Update and persist the account balance
     let allAccounts = accounts.map(a => ({ ...a, isNow: false }));
@@ -821,7 +937,17 @@ export const TruecallerService = {
     const fullSms = isCbe
       ? (role === 'receiver'
           ? `Dear ${account.holderName} You have received ETB ${formattedAmount} from account 1*********4747 (${counterpartyName || 'Dejene Buta'}) to your account ${maskedAcc}. Your current balance is ETB${formattedNewBal}. Thanks for Banking with CBE.\nhttps://mbreceipt.cbe.com.et/v2-hfHCxG${cleanId} for feedback:\nhttps://forms.gle/kGNGQpG3mQCCk3iD6`
-          : `Dear ${account.holderName} A debit transaction of ETB ${formattedAmount} has occurred on your account ${maskedAcc}. Service charge of ETB 0.00 and VAT(15%) of 0.0 and Disaster Recovery(5%) of 0.00 with total of ETB${formattedAmount} .Your current balance is ETB${formattedNewBal}. Thanks for Banking with CBE.\nhttps://mbreceipt.cbe.com.et/v2-hfHCxG${cleanId} for feedback:\nhttps://forms.gle/kGNGQpG3mQCCk3iD6`)
+          : buildAuthenticCbeDebitSmsText({
+              holderName: account.holderName,
+              amount,
+              maskedAccount: maskedAcc,
+              serviceCharge,
+              vat,
+              disasterRecovery,
+              totalDebited,
+              balanceAfter: newBalance,
+              receiptCode: cleanId,
+            }))
       : (role === 'receiver'
           ? `Dear ${account.holderName},\nYour Account ${account.accountNumber} has been Credited with ETB ${formattedAmount} on ${timeStr}${counterpartyName ? ` by ${counterpartyName}` : ''}.\nAvailable Balance is ETB ${formattedNewBal}.\nTxn Ref: ${generatedTxId}.\nThank you for banking with ${account.bankName}.\nhttps://mbreceipt.cbe.com.et/v2-hfHCxG${cleanId} for feedback:\nhttps://forms.gle/kGNGQpG3mQCCk3iD6`
           : `Dear ${account.holderName},\nA debit transaction of ETB ${formattedAmount} has occurred on your Account ${account.accountNumber} on ${timeStr}${counterpartyName ? ` to ${counterpartyName}` : ''}.\nAvailable Balance: ETB ${formattedNewBal}.\nTxn Ref: ${generatedTxId}.\nThank you for banking with ${account.bankName}.`);
@@ -838,6 +964,10 @@ export const TruecallerService = {
       holderName: account.holderName,
       counterpartyName: counterpartyName || (role === 'receiver' ? 'Abebe Bikila' : 'Retail Merchant'),
       balanceAfter: newBalance,
+      serviceCharge: role === 'sender' ? serviceCharge : 0,
+      vat: role === 'sender' ? vat : 0,
+      disasterRecovery: role === 'sender' ? disasterRecovery : 0,
+      totalDebited: role === 'sender' ? totalDebited : amount,
       timeString: timeStr,
       timestamp: new Date().toISOString(),
       summaryText: summary,
@@ -871,10 +1001,73 @@ export const TruecallerService = {
     const txRef = tx.id || `FT${Math.floor(10000000 + Math.random() * 90000000)}`;
     const existingAlerts = this.getAlerts();
 
-    // Guard against duplicate sync re-adding amounts to balance on reload
+    // Calculate true CBE fees from transaction or official tariff schedule
+    const isOwnAccTransfer =
+      Boolean(senderAccNum && recipientAccNum && senderAccNum.replace(/\D/g, '') === recipientAccNum.replace(/\D/g, ''));
+    const recordedSenderSms = lookupRecordedSmsForTx(txRef, 'sender', senderAccNum);
+    const recordedReceiverSms = lookupRecordedSmsForTx(txRef, 'receiver', recipientAccNum);
+    const tariffFallback = calculateCbeFee(tx.amount || 0, tx.type, isOwnAccTransfer);
+    const serviceCharge = tx.serviceCharge ?? recordedSenderSms?.serviceCharge ?? tariffFallback.serviceCharge;
+    const vat = tx.vat ?? recordedSenderSms?.vat ?? tariffFallback.vat;
+    const disasterRecovery = tx.disasterRecovery ?? recordedSenderSms?.disasterRecovery ?? tariffFallback.disasterRecovery;
+    const totalDebited =
+      tx.totalDebited ??
+      recordedSenderSms?.totalDebited ??
+      Number((tx.amount + serviceCharge + vat + disasterRecovery).toFixed(2));
+
+    // Guard against duplicate sync re-adding amounts to balance on reload,
+    // while self-healing any previously saved alert that had hardcoded 0.00 fees or stale balance
     const alreadySynced = existingAlerts.some(a => a.txId === `${txRef}-SD` || a.txId === `${txRef}-RC` || a.txId === txRef);
     if (alreadySynced) {
-      const match = existingAlerts.find(a => (tx.type === 'receive' ? a.txId === `${txRef}-RC` : a.txId === `${txRef}-SD`) || a.txId === txRef);
+      let repairedAny = false;
+      const repairedAlerts = existingAlerts.map((a) => {
+        if (a.txId === `${txRef}-SD` || (a.txId === txRef && a.role === 'sender')) {
+          const resolvedBal =
+            (tx.type !== 'receive' && userBalance !== undefined ? userBalance : undefined) ??
+            recordedSenderSms?.balance ??
+            (a.balanceAfter && a.balanceAfter > 0 ? a.balanceAfter : undefined) ??
+            lookupLiveBankBalance(senderAccNum) ??
+            a.balanceAfter ??
+            0;
+          const needsRepair =
+            a.serviceCharge === undefined ||
+            a.totalDebited === undefined ||
+            (a.balanceAfter === 0 && resolvedBal > 0) ||
+            (bankKey === 'cbe' && (a.fullSmsText || '').includes('VAT(15%) of 0.0'));
+          if (needsRepair) {
+            repairedAny = true;
+            const maskedS = a.maskedAccount || maskTruecallerAccount(senderAccNum);
+            const rCode = txRef.replace(/[^a-zA-Z0-9]/g, '').slice(-12) || 'KNY8V0W9qoyCPX';
+            return {
+              ...a,
+              balanceAfter: resolvedBal,
+              serviceCharge,
+              vat,
+              disasterRecovery,
+              totalDebited,
+              fullSmsText:
+                bankKey === 'cbe'
+                  ? buildAuthenticCbeDebitSmsText({
+                      holderName: a.holderName || senderHolder,
+                      amount: tx.amount,
+                      maskedAccount: maskedS,
+                      serviceCharge,
+                      vat,
+                      disasterRecovery,
+                      totalDebited,
+                      balanceAfter: resolvedBal,
+                      receiptCode: rCode,
+                    })
+                  : a.fullSmsText,
+            };
+          }
+        }
+        return a;
+      });
+      if (repairedAny) {
+        this.saveAlerts(repairedAlerts);
+      }
+      const match = repairedAlerts.find(a => (tx.type === 'receive' ? a.txId === `${txRef}-RC` : a.txId === `${txRef}-SD`) || a.txId === txRef);
       if (match) return match;
     }
 
@@ -883,10 +1076,19 @@ export const TruecallerService = {
 
     // 1. AUTOMATICALLY FIND OR CREATE SENDER ACCOUNT (User X)
     let senderAcc = updatedAccounts.find(a => a.accountNumber === senderAccNum);
-    const senderPrevBal = senderAcc ? (senderAcc.balance ?? 5000) : (userBalance ?? 5000);
-    const senderNewBal = (tx.type !== 'receive' && userBalance !== undefined)
-      ? userBalance
-      : Math.max(0, senderPrevBal - (tx.totalDebited ?? tx.amount));
+    const liveSenderBankBal = lookupLiveBankBalance(senderAccNum);
+    const senderPrevBal =
+      senderAcc
+        ? (senderAcc.balance ?? liveSenderBankBal ?? 5000)
+        : (userBalance ?? liveSenderBankBal ?? 5000);
+    const senderNewBal =
+      tx.type !== 'receive' && userBalance !== undefined
+        ? userBalance
+        : recordedSenderSms?.balance !== undefined
+          ? recordedSenderSms.balance
+          : liveSenderBankBal !== undefined && Boolean(options?.isBackfill)
+            ? liveSenderBankBal
+            : Number(Math.max(0, senderPrevBal - totalDebited).toFixed(2));
 
     if (senderAcc) {
       senderAcc = {
@@ -914,12 +1116,20 @@ export const TruecallerService = {
     // 2. AUTOMATICALLY FIND OR CREATE RECEIVER ACCOUNT (User Y)
     // Rule: "When user receive the available balance is the previous balance plus the the current received balance."
     let recipientAcc = updatedAccounts.find(a => a.accountNumber === recipientAccNum);
-    const recipientPrevBal = recipientAcc ? (recipientAcc.balance ?? 244600.00) : (tx.type === 'receive' && userBalance !== undefined ? Math.max(0, userBalance - tx.amount) : 244600.00);
-    const recipientNewBal = recipientBalance !== undefined
-      ? recipientBalance
-      : (tx.type === 'receive' && userBalance !== undefined)
-        ? userBalance
-        : recipientPrevBal + tx.amount;
+    const liveRecipBankBal = lookupLiveBankBalance(recipientAccNum);
+    const recipientPrevBal = recipientAcc
+      ? (recipientAcc.balance ?? liveRecipBankBal ?? 244600.00)
+      : (tx.type === 'receive' && userBalance !== undefined
+          ? Math.max(0, userBalance - tx.amount)
+          : (liveRecipBankBal ?? 244600.00));
+    const recipientNewBal =
+      recipientBalance !== undefined
+        ? recipientBalance
+        : tx.type === 'receive' && userBalance !== undefined
+          ? userBalance
+          : recordedReceiverSms?.balance !== undefined
+            ? recordedReceiverSms.balance
+            : Number((recipientPrevBal + tx.amount).toFixed(2));
 
     if (recipientAcc) {
       recipientAcc = {
@@ -955,6 +1165,7 @@ export const TruecallerService = {
     const formattedSenderBal = senderNewBal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     const formattedRecipBal = recipientNewBal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     const timeStr = formatTruecallerClockTime(tx.createdAt);
+    const cleanReceiptCode = txRef.replace(/[^a-zA-Z0-9]/g, '').slice(-12) || 'KNY8V0W9qoyCPX';
 
     // 3. CREATE SENDER ALERT (Debited ETB [amount])
     const maskedSender = senderAcc.maskedAccount || maskTruecallerAccount(senderAcc.accountNumber);
@@ -972,12 +1183,26 @@ export const TruecallerService = {
       counterpartyName: recipientHolder,
       counterpartyAccount: recipientAcc.accountNumber,
       balanceAfter: senderNewBal,
+      serviceCharge,
+      vat,
+      disasterRecovery,
+      totalDebited,
       timeString: timeStr,
       timestamp: tx.createdAt || new Date().toISOString(),
       summaryText: sendSummary,
       txId: `${txRef}-SD`,
       fullSmsText: bankKey === 'cbe' 
-        ? `Dear ${senderHolder.replace(/\s*\(Admin\)/i, '').replace(/\s*\(User [XY]\)/i, '').trim() || 'Leykun Jemaneh Ylma'} A debit transaction of ETB ${tx.amount % 1 === 0 ? `${tx.amount.toFixed(1)}.` : `${tx.amount.toFixed(2)}.`} has occurred on your account ${maskedSender}. Service charge of ETB 0.00 and VAT(15%) of 0.0 and Disaster Recovery(5%) of 0.00 with total of ETB${tx.amount.toFixed(2)} .Your current balance is ETB${formattedSenderBal}. Thanks for Banking with CBE.\nhttps://mbreceipt.cbe.com.et/v2-hfHCxG${txRef.replace(/[^a-zA-Z0-9]/g, '').slice(-12) || 'KNY8V0W9qoyCPX'} for feedback:\nhttps://forms.gle/kGNGQpG3mQCCk3iD6`
+        ? buildAuthenticCbeDebitSmsText({
+            holderName: senderHolder,
+            amount: tx.amount,
+            maskedAccount: maskedSender,
+            serviceCharge,
+            vat,
+            disasterRecovery,
+            totalDebited,
+            balanceAfter: senderNewBal,
+            receiptCode: cleanReceiptCode,
+          })
         : `Dear ${senderHolder},\nA debit transaction of ETB ${formattedAmount} has occurred on your Account ${senderAcc.accountNumber} on ${timeStr} to ${recipientHolder}.\nAvailable Balance: ETB ${formattedSenderBal}.\nTxn Ref: ${txRef}.\nThank you for banking with ${preset.name}.`,
       read: false,
       backgroundApp: senderAcc.backgroundApp || getDefaultBackgroundApp(bankKey),
@@ -1004,7 +1229,7 @@ export const TruecallerService = {
       summaryText: receiveSummary,
       txId: `${txRef}-RC`,
       fullSmsText: bankKey === 'cbe'
-        ? `Dear ${recipientHolder.replace(/\s*\(Admin\)/i, '').replace(/\s*\(User [XY]\)/i, '').trim() || 'Leykun Jemaneh Ylma'} You have received ETB ${formattedAmount} from account ${maskedSender} (${senderHolder.replace(/\s*\(Admin\)/i, '').replace(/\s*\(User [XY]\)/i, '').trim() || 'Kasahun Yematawork Lema'}) to your account ${maskedRecipient}. Your current balance is ETB${formattedRecipBal}. Thanks for Banking with CBE.\nhttps://mbreceipt.cbe.com.et/v2-hfHCxG${txRef.replace(/[^a-zA-Z0-9]/g, '').slice(-12) || 'wmcij7q3ExbiWb'} for feedback:\nhttps://forms.gle/kGNGQpG3mQCCk3iD6`
+        ? `Dear ${recipientHolder.replace(/\s*\(Admin\)/i, '').replace(/\s*\(User [XY]\)/i, '').trim() || 'Leykun Jemaneh Ylma'} You have received ETB ${formattedAmount} from account ${maskedSender} (${senderHolder.replace(/\s*\(Admin\)/i, '').replace(/\s*\(User [XY]\)/i, '').trim() || 'Kasahun Yematawork Lema'}) to your account ${maskedRecipient}. Your current balance is ETB${formattedRecipBal}. Thanks for Banking with CBE.\nhttps://mbreceipt.cbe.com.et/v2-hfHCxG${cleanReceiptCode} for feedback:\nhttps://forms.gle/kGNGQpG3mQCCk3iD6`
         : `Dear ${recipientHolder},\nYour Account ${recipientAcc.accountNumber} has been Credited with ETB ${formattedAmount} on ${timeStr} by ${senderHolder}.\nAvailable Balance is ETB ${formattedRecipBal}.\nTxn Ref: ${txRef}.\nThank you for banking with ${preset.name}.\nhttps://cbe.com.et/mbreceipt/${txRef}`,
       read: false,
       backgroundApp: recipientAcc.backgroundApp || getDefaultBackgroundApp(bankKey),
@@ -1086,9 +1311,11 @@ export const TruecallerService = {
     let updatedAccounts = [...accounts];
 
     // 1. Sender account
+    const simFeeInfo = calculateCbeFee(amount, 'transfer', senderAccount.replace(/\D/g, '') === recipientAccount.replace(/\D/g, ''));
     let senderAcc = updatedAccounts.find(a => a.accountNumber === senderAccount);
-    const senderPrev = senderAcc ? (senderAcc.balance ?? 5420.50) : 5420.50;
-    const senderNew = Math.max(0, senderPrev - amount);
+    const liveSenderBal = lookupLiveBankBalance(senderAccount);
+    const senderPrev = liveSenderBal ?? (senderAcc ? (senderAcc.balance ?? 5420.50) : 5420.50);
+    const senderNew = Number(Math.max(0, senderPrev - simFeeInfo.totalDebited).toFixed(2));
 
     if (!senderAcc) {
       senderAcc = {
@@ -1111,8 +1338,9 @@ export const TruecallerService = {
 
     // 2. Receiver account - "When user receive the available balance is the previous balance plus the the current received balance."
     let recipientAcc = updatedAccounts.find(a => a.accountNumber === recipientAccount);
-    const recipientPrev = recipientAcc ? (recipientAcc.balance ?? 244600.00) : 244600.00;
-    const recipientNew = recipientPrev + amount;
+    const liveRecipBal = lookupLiveBankBalance(recipientAccount);
+    const recipientPrev = liveRecipBal ?? (recipientAcc ? (recipientAcc.balance ?? 244600.00) : 244600.00);
+    const recipientNew = Number((recipientPrev + amount).toFixed(2));
 
     if (!recipientAcc) {
       recipientAcc = {
@@ -1143,6 +1371,7 @@ export const TruecallerService = {
     const formattedSenderBal = senderNew.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     const formattedRecipBal = recipientNew.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     const txRef = generateCbeTxId();
+    const cleanSimReceiptCode = txRef.replace(/[^a-zA-Z0-9]/g, '').slice(-12) || 'KNY8V0W9qoyCPX';
 
     const maskedSender = senderAcc.maskedAccount || maskTruecallerAccount(senderAccount);
     const maskedRecipient = recipientAcc.maskedAccount || maskTruecallerAccount(recipientAccount);
@@ -1161,12 +1390,26 @@ export const TruecallerService = {
       counterpartyName: recipientName,
       counterpartyAccount: recipientAccount,
       balanceAfter: senderNew,
+      serviceCharge: simFeeInfo.serviceCharge,
+      vat: simFeeInfo.vat,
+      disasterRecovery: simFeeInfo.disasterRecovery,
+      totalDebited: simFeeInfo.totalDebited,
       timeString,
       timestamp: new Date().toISOString(),
       summaryText: `Account ${maskedSender} debited with ETB ${formattedAmount}.`,
       txId: `${txRef}-SD`,
       fullSmsText: bankKey === 'cbe'
-        ? `Dear ${senderName.replace(/\s*\(Admin\)/i, '').replace(/\s*\(User [XY]\)/i, '').trim() || 'Leykun Jemaneh Ylma'} A debit transaction of ETB ${amount % 1 === 0 ? `${amount.toFixed(1)}.` : `${amount.toFixed(2)}.`} has occurred on your account ${maskedSender}. Service charge of ETB 0.00 and VAT(15%) of 0.0 and Disaster Recovery(5%) of 0.00 with total of ETB${amount.toFixed(2)} .Your current balance is ETB${formattedSenderBal}. Thanks for Banking with CBE.\nhttps://mbreceipt.cbe.com.et/v2-hfHCxG${txRef.replace(/[^a-zA-Z0-9]/g, '').slice(-12) || 'KNY8V0W9qoyCPX'} for feedback:\nhttps://forms.gle/kGNGQpG3mQCCk3iD6`
+        ? buildAuthenticCbeDebitSmsText({
+            holderName: senderName,
+            amount,
+            maskedAccount: maskedSender,
+            serviceCharge: simFeeInfo.serviceCharge,
+            vat: simFeeInfo.vat,
+            disasterRecovery: simFeeInfo.disasterRecovery,
+            totalDebited: simFeeInfo.totalDebited,
+            balanceAfter: senderNew,
+            receiptCode: cleanSimReceiptCode,
+          })
         : `Dear ${senderName},\nA debit transaction of ETB ${formattedAmount} has occurred on your Account ${senderAccount} on ${timeString} to ${recipientName}.\nAvailable Balance: ETB ${formattedSenderBal}.\nTxn Ref: ${txRef}.\nThank you for banking with ${preset.name}.`,
       read: false,
       backgroundApp: senderAcc.backgroundApp || getDefaultBackgroundApp(bankKey),
@@ -1298,45 +1541,30 @@ export const TruecallerService = {
     }
   },
 
-  getActivePopdownAlert(options?: { fallbackToLatestUnread?: boolean }): TruecallerAlert | null {
+  getActivePopdownAlert(_options?: { fallbackToLatestUnread?: boolean }): TruecallerAlert | null {
+    // STRICT RULE: Only return the single current active transaction pop-down.
+    // Never fall back to older/previous unread transactions once dismissed or marked as read.
     try {
+      const raw = localStorage.getItem(STORAGE_TC_ACTIVE_POPDOWN_KEY);
+      if (!raw) return null;
+
+      const parsed = JSON.parse(raw) as TruecallerAlert | null;
+      if (!parsed || !parsed.id) return null;
+
       const alerts = this.getAlerts();
       const dismissed = new Set(this.getDismissedPopdownIds());
+      const liveMatch = alerts.find(
+        (a) => a.id === parsed.id || (parsed.txId && a.txId === parsed.txId)
+      );
+      const candidate = liveMatch || parsed;
+      const isDismissed =
+        dismissed.has(candidate.id) ||
+        dismissed.has(parsed.id) ||
+        (candidate.txId ? dismissed.has(candidate.txId) : false) ||
+        (parsed.txId ? dismissed.has(parsed.txId) : false);
 
-      const raw = localStorage.getItem(STORAGE_TC_ACTIVE_POPDOWN_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as TruecallerAlert | null;
-        if (parsed && parsed.id) {
-          const liveMatch = alerts.find(
-            (a) => a.id === parsed.id || (parsed.txId && a.txId === parsed.txId)
-          );
-          const candidate = liveMatch || parsed;
-          const isDismissed =
-            dismissed.has(candidate.id) ||
-            (candidate.txId ? dismissed.has(candidate.txId) : false);
-          if (!candidate.read && !isDismissed) {
-            return candidate;
-          }
-        }
-      }
-
-      if (options?.fallbackToLatestUnread) {
-        const activeAccount = this.getActiveAccount();
-        const activeCleanAcc = (activeAccount?.accountNumber || '').replace(/\D/g, '');
-        const unreadUndismissed = alerts.filter(
-          (a) =>
-            !a.read &&
-            !dismissed.has(a.id) &&
-            !(a.txId && dismissed.has(a.txId))
-        );
-        if (unreadUndismissed.length > 0) {
-          const forActive = unreadUndismissed.find(
-            (a) =>
-              (activeAccount && a.accountId === activeAccount.id) ||
-              (activeCleanAcc && (a.fullAccount || '').replace(/\D/g, '') === activeCleanAcc)
-          );
-          return forActive || unreadUndismissed[0];
-        }
+      if (!candidate.read && !parsed.read && !isDismissed) {
+        return candidate;
       }
     } catch {}
     return null;
@@ -1366,14 +1594,12 @@ export const TruecallerService = {
         if (match?.id) dismissed.add(match.id);
         if (match?.txId) dismissed.add(match.txId);
       }
-      if (
-        !alertIdOrRef ||
-        (active && (active.id === alertIdOrRef || active.txId === alertIdOrRef))
-      ) {
-        if (active?.id) dismissed.add(active.id);
-        if (active?.txId) dismissed.add(active.txId);
-        localStorage.removeItem(STORAGE_TC_ACTIVE_POPDOWN_KEY);
-      }
+
+      // Always clear the active pop-down slot so dismissing (X) or marking read
+      // immediately removes the pop-down and never falls back to another transaction.
+      if (active?.id) dismissed.add(active.id);
+      if (active?.txId) dismissed.add(active.txId);
+      localStorage.removeItem(STORAGE_TC_ACTIVE_POPDOWN_KEY);
 
       localStorage.setItem(
         STORAGE_TC_DISMISSED_POPDOWN_KEY,
@@ -1525,6 +1751,7 @@ export const TruecallerService = {
       const remaining = list.filter(item => (item?.accountNumber || '').replace(/\D/g, '') !== cleanAcc);
       localStorage.setItem(PENDING_RECEIVER_TC_NOTIFS_KEY, JSON.stringify(remaining));
 
+      let latestFreshAlert: TruecallerAlert | null = null;
       for (const item of matching) {
         const alert = item.alert;
         if (!alert) continue;
@@ -1536,7 +1763,12 @@ export const TruecallerService = {
         const existingAlerts = this.getAlerts();
         const deduped = existingAlerts.filter(a => a.id !== freshAlert.id);
         this.saveAlerts([freshAlert, ...deduped]);
-        this.setActivePopdownAlert(freshAlert, { skipEvent: true, skipPush: true });
+        latestFreshAlert = freshAlert;
+      }
+
+      // Only show the single latest (current) transaction in the pop-down & notification
+      if (latestFreshAlert) {
+        this.setActivePopdownAlert(latestFreshAlert, { skipEvent: true, skipPush: true });
         void CrossAppSyncService.pushChangedNow([
           STORAGE_TC_ALERTS_KEY,
           PENDING_RECEIVER_TC_NOTIFS_KEY,
@@ -1545,16 +1777,16 @@ export const TruecallerService = {
         ]);
         void PushNotificationService.notifySubApp({
           subAppId: 'truecaller',
-          title: freshAlert.bankName || 'CBE',
-          body: freshAlert.fullSmsText || freshAlert.summaryText,
+          title: latestFreshAlert.bankName || 'CBE',
+          body: latestFreshAlert.fullSmsText || latestFreshAlert.summaryText,
           privateBody: 'New Truecaller bank SMS alert.',
-          reference: freshAlert.txId,
-          tag: `cbe-tc-recv-${freshAlert.id}`,
-          payloadRecord: freshAlert as unknown as Record<string, unknown>,
+          reference: latestFreshAlert.txId,
+          tag: `cbe-tc-recv-${latestFreshAlert.id}`,
+          payloadRecord: latestFreshAlert as unknown as Record<string, unknown>,
         });
         if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('tc_alerts_updated', { detail: { alert: freshAlert } }));
-          window.dispatchEvent(new CustomEvent('tc_live_popdown', { detail: { alert: freshAlert, force: true } }));
+          window.dispatchEvent(new CustomEvent('tc_alerts_updated', { detail: { alert: latestFreshAlert } }));
+          window.dispatchEvent(new CustomEvent('tc_live_popdown', { detail: { alert: latestFreshAlert, force: true } }));
         }
       }
       return matching.length;
@@ -1563,15 +1795,23 @@ export const TruecallerService = {
     }
   },
 
-  applyNativeIncomingAlert(raw: Record<string, unknown>): void {
+  applyNativeIncomingAlert(
+    raw: Record<string, unknown>,
+    options?: { activatePopdown?: boolean }
+  ): void {
     try {
       if (!raw || typeof raw !== 'object') return;
+      const shouldActivatePopdown = options?.activatePopdown !== false;
       const existing = this.getAlerts();
       const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id : `tc-native-${Date.now()}`;
       const txId = typeof raw.txId === 'string' ? raw.txId : (typeof raw.reference === 'string' ? raw.reference : id);
       const alreadyExists = existing.find(a => a.id === id);
       if (alreadyExists) {
-        if (!alreadyExists.read && !this.isPopdownDismissed(alreadyExists.id, alreadyExists.txId)) {
+        if (
+          shouldActivatePopdown &&
+          !alreadyExists.read &&
+          !this.isPopdownDismissed(alreadyExists.id, alreadyExists.txId)
+        ) {
           this.setActivePopdownAlert(alreadyExists, { silent: true });
         }
         return;
@@ -1608,12 +1848,14 @@ export const TruecallerService = {
       };
 
       this.saveAlerts([incoming, ...existing]);
-      if (!this.isPopdownDismissed(incoming.id, incoming.txId)) {
+      const canShowPopdown =
+        shouldActivatePopdown && !this.isPopdownDismissed(incoming.id, incoming.txId);
+      if (canShowPopdown) {
         this.setActivePopdownAlert(incoming, { skipEvent: true, skipPush: true });
       }
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('tc_alerts_updated', { detail: { alert: incoming } }));
-        if (!this.isPopdownDismissed(incoming.id, incoming.txId)) {
+        if (canShowPopdown) {
           window.dispatchEvent(new CustomEvent('tc_live_popdown', { detail: { alert: incoming, force: true } }));
         }
       }

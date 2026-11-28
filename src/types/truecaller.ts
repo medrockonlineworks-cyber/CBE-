@@ -48,6 +48,10 @@ export interface TruecallerAlert {
   counterpartyName?: string;
   counterpartyAccount?: string;
   balanceAfter?: number;
+  serviceCharge?: number;
+  vat?: number;
+  disasterRecovery?: number;
+  totalDebited?: number;
   timeString: string;       // e.g. "11:58 AM"
   timestamp: string;        // ISO string
   summaryText: string;      // "Account 1XXXXXXXX9165 credited with ETB 450.00."

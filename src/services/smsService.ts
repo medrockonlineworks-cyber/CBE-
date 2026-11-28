@@ -141,13 +141,16 @@ export function formatCbeDebitMessage(params: {
     ? `${params.amount.toFixed(1)}.` 
     : `${params.amount.toFixed(2)}.`;
   const maskedSenderAcc = maskAccountNumber(params.senderAccountNumber);
-  const formattedSc = params.serviceCharge.toFixed(2);
-  const formattedVat = params.vat.toFixed(2);
-  const formattedDr = params.disasterRecovery.toFixed(2);
-  const formattedTotal = params.totalDebited.toFixed(2);
+  const formattedSc = Number(params.serviceCharge || 0).toFixed(2);
+  const formattedVat = Number(params.vat || 0).toFixed(2);
+  const formattedDr = Number(params.disasterRecovery || 0).toFixed(2);
+  const formattedTotal = Number(params.totalDebited || params.amount).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
   const formattedBal = params.balance !== undefined
     ? Number(params.balance).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-    : '1,755.47';
+    : '0.00';
   const fbUrl = params.feedbackUrl || DEFAULT_FEEDBACK_URL;
 
   return `Dear ${cleanSenderName} A debit transaction of ETB ${formattedAmt} has occurred on your account ${maskedSenderAcc}. Service charge of ETB ${formattedSc} and VAT(15%) of ETB${formattedVat} and Disaster Recovery(5%) of ${formattedDr} with total of ETB${formattedTotal} .Your current balance is ETB${formattedBal}. Thanks for Banking with CBE.\n${params.receiptUrl} for feedback:\n${fbUrl}`;
@@ -1151,18 +1154,50 @@ export class SmsService {
       const rawName = tx.senderName || 'Leykun Jemaneh Ylma';
       const senderName = rawName.replace(/\s*\(Admin\)/i, '').replace(/\s*\(\d{4}\)/, '').trim() || 'Leykun Jemaneh Ylma';
 
+      // Resolve true sender balance from bank DB if caller didn't pass it explicitly
+      let resolvedSenderBalance = senderBalance;
+      if (resolvedSenderBalance === undefined && typeof window !== 'undefined') {
+        try {
+          const rawAccs = localStorage.getItem('tana_accounts');
+          const accs = rawAccs ? JSON.parse(rawAccs) : [];
+          const hitAcc = Array.isArray(accs)
+            ? accs.find((a: any) => String(a?.accountNumber || '').replace(/\D/g, '') === senderAccNum)
+            : null;
+          if (hitAcc && typeof hitAcc.balance === 'number') {
+            resolvedSenderBalance = hitAcc.balance;
+          } else {
+            const rawUsers = localStorage.getItem('tana_users');
+            const users = rawUsers ? JSON.parse(rawUsers) : [];
+            const hitUser = Array.isArray(users)
+              ? users.find((u: any) => String(u?.accountNumber || '').replace(/\D/g, '') === senderAccNum)
+              : null;
+            if (hitUser && typeof hitUser.balance === 'number') {
+              resolvedSenderBalance = hitUser.balance;
+            }
+          }
+        } catch {}
+        if (resolvedSenderBalance === undefined) {
+          const existingSmsAcc = this.getAccounts().find(a => a.accountNumber === senderAccNum);
+          if (existingSmsAcc && typeof existingSmsAcc.balance === 'number') {
+            resolvedSenderBalance = existingSmsAcc.balance;
+          }
+        }
+      }
+
       // Ensure sender account is registered
-      this.ensureAccount(senderAccNum, senderName, senderBalance);
+      this.ensureAccount(senderAccNum, senderName, resolvedSenderBalance);
 
       // Automatically switch active SMS conversation to the sender's account
       this.setActiveAccountNumber(senderAccNum);
 
       // Calculate CBE service fees matching the official layout
-      const feeInfo = calculateCbeFee(tx.amount || 0, tx.type);
+      const isOwnTransfer =
+        Boolean(senderAccNum && tx.recipientAccount && senderAccNum === tx.recipientAccount.replace(/\D/g, ''));
+      const feeInfo = calculateCbeFee(tx.amount || 0, tx.type, isOwnTransfer);
       const serviceCharge = tx.serviceCharge ?? feeInfo.serviceCharge;
       const vat = tx.vat ?? feeInfo.vat;
       const disasterRecovery = tx.disasterRecovery ?? feeInfo.disasterRecovery;
-      const totalDebited = tx.totalDebited ?? (tx.amount + (tx.fee ?? feeInfo.totalFee));
+      const totalDebited = tx.totalDebited ?? Number((tx.amount + serviceCharge + vat + disasterRecovery).toFixed(2));
 
       const debitBody = formatCbeDebitMessage({
         senderName,
@@ -1172,7 +1207,7 @@ export class SmsService {
         vat,
         disasterRecovery,
         totalDebited,
-        balance: senderBalance,
+        balance: resolvedSenderBalance,
         receiptUrl,
         feedbackUrl,
       });
@@ -1191,7 +1226,7 @@ export class SmsService {
         vat,
         disasterRecovery,
         totalDebited,
-        balance: senderBalance,
+        balance: resolvedSenderBalance,
         message: debitBody,
         receiptUrl,
         feedbackUrl,
@@ -1220,7 +1255,7 @@ export class SmsService {
           vat,
           disasterRecovery,
           totalDebited,
-          balance: senderBalance,
+          balance: resolvedSenderBalance,
           message: formatCbeDebitMessage({
             senderName: 'Leykun Jemaneh Ylma',
             amount: tx.amount,
@@ -1229,7 +1264,7 @@ export class SmsService {
             vat,
             disasterRecovery,
             totalDebited,
-            balance: senderBalance,
+            balance: resolvedSenderBalance,
             receiptUrl,
             feedbackUrl,
           }),
@@ -1241,12 +1276,33 @@ export class SmsService {
       }
 
       if (receiverAccNum) {
-        // Calculate receiver balance: "When user receive the available balance is the previous balance plus the current received balance."
+        // Calculate receiver balance: prefer passed balance, then live bank DB balance, then SMS account balance + amount
         let calcRecBal = receiverBalance;
+        if (calcRecBal === undefined && typeof window !== 'undefined') {
+          try {
+            const rawAccs = localStorage.getItem('tana_accounts');
+            const accs = rawAccs ? JSON.parse(rawAccs) : [];
+            const hitAcc = Array.isArray(accs)
+              ? accs.find((a: any) => String(a?.accountNumber || '').replace(/\D/g, '') === receiverAccNum)
+              : null;
+            if (hitAcc && typeof hitAcc.balance === 'number') {
+              calcRecBal = hitAcc.balance;
+            } else {
+              const rawUsers = localStorage.getItem('tana_users');
+              const users = rawUsers ? JSON.parse(rawUsers) : [];
+              const hitUser = Array.isArray(users)
+                ? users.find((u: any) => String(u?.accountNumber || '').replace(/\D/g, '') === receiverAccNum)
+                : null;
+              if (hitUser && typeof hitUser.balance === 'number') {
+                calcRecBal = hitUser.balance;
+              }
+            }
+          } catch {}
+        }
         if (calcRecBal === undefined) {
           const recAcc = this.getAccounts().find(a => a.accountNumber === receiverAccNum);
           const prevBal = recAcc ? recAcc.balance : 244600.0;
-          calcRecBal = prevBal + tx.amount;
+          calcRecBal = Number((prevBal + tx.amount).toFixed(2));
         }
 
         // Ensure receiver account exists independently

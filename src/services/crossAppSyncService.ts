@@ -897,7 +897,9 @@ class CrossAppSyncEngine {
 
         let resolvedValue: string | null = null;
         if (remote.value !== currentVal) {
-          if (remoteUpdatedAt > currentLocalTs || currentVal === null) {
+          const canApplyNullLocal =
+            currentVal === null && (!CLEARABLE_SYNC_KEYS.has(key) || currentLocalTs === 0);
+          if (remoteUpdatedAt > currentLocalTs || canApplyNullLocal) {
             resolvedValue = remote.value;
           } else if (isAccountRegistryKey) {
             // Union-merge CBE account registries even if local timestamp is newer/equal

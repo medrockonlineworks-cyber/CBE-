@@ -385,17 +385,20 @@ public class IncomingSubAppReceiver extends BroadcastReceiver {
                     .setCustomBigContentView(rv)
                     .setCustomHeadsUpContentView(rv);
 
-                // Track active Truecaller notification ID so in-app Cancel / Mark as read clears it too
+                // Cancel any previous Truecaller notifications so ONLY the current transaction is displayed
                 try {
                     SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-                    JSONArray activeIds = new JSONArray(prefs.getString(KEY_ACTIVE_TC_NOTIF_IDS, "[]"));
-                    activeIds.put(notifId);
-                    JSONArray trimmedIds = new JSONArray();
-                    int startIdx = Math.max(0, activeIds.length() - 20);
-                    for (int i = startIdx; i < activeIds.length(); i++) {
-                        trimmedIds.put(activeIds.get(i));
+                    JSONArray prevIds = new JSONArray(prefs.getString(KEY_ACTIVE_TC_NOTIF_IDS, "[]"));
+                    NotificationManagerCompat prevNm = NotificationManagerCompat.from(context);
+                    for (int i = 0; i < prevIds.length(); i++) {
+                        int oldId = prevIds.optInt(i, -1);
+                        if (oldId > 0 && oldId != notifId) {
+                            prevNm.cancel(oldId);
+                        }
                     }
-                    prefs.edit().putString(KEY_ACTIVE_TC_NOTIF_IDS, trimmedIds.toString()).apply();
+                    JSONArray onlyCurrentId = new JSONArray();
+                    onlyCurrentId.put(notifId);
+                    prefs.edit().putString(KEY_ACTIVE_TC_NOTIF_IDS, onlyCurrentId.toString()).apply();
                 } catch (Exception ignored) {
                 }
             } else {

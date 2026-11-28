@@ -128,8 +128,9 @@ export const TruecallerSmsPopdownOverlay: React.FC<TruecallerSmsPopdownOverlayPr
   const syncPopdownFromStore = (playSoundIfNew: boolean) => {
     const isInTruecaller = activeView === 'truecaller';
     if (isInTruecaller) {
+      // Strictly show ONLY the current active transaction pop-down (never fall back to older unread messages)
       const persisted = TruecallerService.getActivePopdownAlert({
-        fallbackToLatestUnread: true,
+        fallbackToLatestUnread: false,
       });
       if (persisted) {
         showAlertPopdown(persisted, playSoundIfNew);
@@ -192,9 +193,8 @@ export const TruecallerSmsPopdownOverlay: React.FC<TruecallerSmsPopdownOverlayPr
     };
 
     const handleExplicitDismiss = () => {
-      // Explicitly canceled (×) or marked as read: deactivate and hide
-      activatedInTruecallerRef.current = false;
-      syncPopdownFromStore(false);
+      // Explicitly canceled (×) or marked as read: deactivate and immediately remove without showing another transaction
+      hideOverlayVisually(true);
     };
 
     const handleVisible = () => {
@@ -263,17 +263,15 @@ export const TruecallerSmsPopdownOverlay: React.FC<TruecallerSmsPopdownOverlayPr
 
   const handleExplicitCancel = (e: React.MouseEvent) => {
     e.stopPropagation();
-    TruecallerService.dismissPopdownAlert(activeAlert.id);
     hideOverlayVisually(true);
+    TruecallerService.dismissPopdownAlert(activeAlert.id);
   };
 
   const handleMarkAsRead = (e: React.MouseEvent) => {
     e.stopPropagation();
-    TruecallerService.markAlertAsRead(activeAlert.id);
     setIsMarkedRead(true);
-    window.setTimeout(() => {
-      hideOverlayVisually(true);
-    }, 380);
+    hideOverlayVisually(true);
+    TruecallerService.markAlertAsRead(activeAlert.id);
   };
 
   const handleToggleBreakdown = (e: React.MouseEvent) => {

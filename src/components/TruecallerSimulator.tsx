@@ -98,6 +98,7 @@ import {
   getDefaultBackgroundApp
 } from '../services/truecallerService';
 import { LocalDb } from '../lib/mockData';
+import { calculateCbeFee } from '../lib/cbeTariff';
 import { Transaction } from '../types';
 import { Capacitor } from '@capacitor/core';
 import { SystemBarsService } from '../services/systemBarsService';
@@ -147,6 +148,29 @@ function updateSmsAvailableBalance(messageText: string, balance: number): string
   // Available Balance: ETB ...
   if (/Available Balance\s*:\s*ETB\s*[\d,]+(\.\d+)?/i.test(messageText)) {
     return messageText.replace(/Available Balance\s*:\s*ETB\s*[\d,]+(\.\d+)?/i, `Available Balance: ETB ${formattedBal}`);
+  }
+  return messageText;
+}
+
+function updateSmsDebitBreakdown(
+  messageText: string,
+  fees: { serviceCharge: number; vat: number; disasterRecovery: number; totalDebited: number }
+): string {
+  if (!messageText) return messageText;
+  const scStr = Number(fees.serviceCharge || 0).toFixed(2);
+  const vatStr = Number(fees.vat || 0).toFixed(2);
+  const drStr = Number(fees.disasterRecovery || 0).toFixed(2);
+  const totStr = Number(fees.totalDebited || 0).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const feeRegex =
+    /Service charge of ETB\s*[\d,.]+\s*and VAT\(15%\)\s*of\s*(?:ETB\s*)?[\d,.]+\s*and Disaster Recovery\(5%\)\s*of\s*(?:ETB\s*)?[\d,.]+\s*with total of ETB\s*[\d,.]+/i;
+  if (feeRegex.test(messageText)) {
+    return messageText.replace(
+      feeRegex,
+      `Service charge of ETB ${scStr} and VAT(15%) of ETB${vatStr} and Disaster Recovery(5%) of ${drStr} with total of ETB${totStr}`
+    );
   }
   return messageText;
 }
@@ -760,10 +784,7 @@ export default function TruecallerSimulator({ onBack }: TruecallerSimulatorProps
   // Sync explicit native overlay/notification Cancel or Mark-as-read back into takeover screen
   useEffect(() => {
     const handleExplicitExternalDismiss = () => {
-      const stillActive = TruecallerService.getActivePopdownAlert();
-      if (!stillActive) {
-        setIsPopdownVisible(false);
-      }
+      setIsPopdownVisible(false);
     };
     window.addEventListener('tc_popdown_dismissed', handleExplicitExternalDismiss);
     window.addEventListener('cbe_native_truecaller_dismissed', handleExplicitExternalDismiss);
@@ -960,54 +981,179 @@ export default function TruecallerSimulator({ onBack }: TruecallerSimulatorProps
     }
     const dedupedAlerts = Array.from(uniqueAlertsMap.values());
 
-    // Sort chronologically (oldest first) to ensure mathematically progressive balance:
-    // "When user receive the available balance is the previous balance plus the the current received balance."
+    // Resolve the TRUE live current balance of the selected account from LocalDb first
+    const cleanCurAcc = (curAccount || '').replace(/\D/g, '');
+    let liveCurrentBalance = activeAccount?.balance ?? 298.54;
+    try {
+      const dbAccs = LocalDb.getAllAccounts();
+      const matchedDbAcc = dbAccs.find(a => (a.accountNumber || '').replace(/\D/g, '') === cleanCurAcc);
+      if (matchedDbAcc && typeof matchedDbAcc.balance === 'number' && !Number.isNaN(matchedDbAcc.balance)) {
+        liveCurrentBalance = matchedDbAcc.balance;
+      } else {
+        const dbUsers = LocalDb.getUsers();
+        const matchedDbUser = dbUsers.find(u => (u.accountNumber || '').replace(/\D/g, '') === cleanCurAcc);
+        if (matchedDbUser && typeof matchedDbUser.balance === 'number' && !Number.isNaN(matchedDbUser.balance)) {
+          liveCurrentBalance = matchedDbUser.balance;
+        }
+      }
+    } catch {}
+
+    // Lookup maps for real banking transactions and recorded SMS balances
+    const txById = new Map<string, Transaction>();
+    for (const tx of rawAppTransactions) {
+      if (tx?.id) txById.set(tx.id, tx);
+      if (tx?.reference) txById.set(tx.reference, tx);
+    }
+
+    const smsByTxRole = new Map<string, any>();
+    try {
+      const allSms = SmsService.getSmsMessages(cleanCurAcc || undefined);
+      for (const m of allSms) {
+        if (m?.transactionId) {
+          smsByTxRole.set(`${m.transactionId}|${m.role || ''}`, m);
+          if (!smsByTxRole.has(m.transactionId)) {
+            smsByTxRole.set(m.transactionId, m);
+          }
+        }
+      }
+    } catch {}
+
+    const stripTxSuffix = (txId?: string) =>
+      (txId || '').replace(/-(SD|RC)$/i, '').trim();
+
+    const isSeededHistoricalAlert = (a: TruecallerAlert) =>
+      a.id.startsWith('tc-alert-leykun-') ||
+      a.id.startsWith('tc-alert-seed-') ||
+      a.txId === 'v2-hfHCxGwmcij7q3ExbiWb' ||
+      a.txId === 'v2-hfHCxGKNY8V0W9qoyCPX' ||
+      a.txId === 'FT26248KLR82';
+
+    // Sort chronologically (oldest first)
     const sortedAlerts = [...dedupedAlerts].sort((a, b) => {
       const tA = new Date(a.timestamp).getTime() || 0;
       const tB = new Date(b.timestamp).getTime() || 0;
       return tA - tB;
     });
 
-    // Calculate baseline balance prior to these alerts
-    let netAlertsDelta = 0;
-    for (const a of sortedAlerts) {
-      if (a.role === 'receiver') {
-        netAlertsDelta += a.amount;
-      } else {
-        netAlertsDelta -= a.amount;
-      }
-    }
+    // Resolve true fee breakdown (service charge, VAT 15%, Disaster Recovery 5%, total debited) for every alert
+    const resolvedMeta = sortedAlerts.map((a) => {
+      const baseTxId = stripTxSuffix(a.txId);
+      const matchedTx = baseTxId ? txById.get(baseTxId) : undefined;
+      const matchedSms =
+        (baseTxId ? smsByTxRole.get(`${baseTxId}|${a.role}`) : undefined) ||
+        (baseTxId ? smsByTxRole.get(baseTxId) : undefined);
 
-    const currentFinalBalance = activeAccount ? activeAccount.balance : 8879100.00;
-    let runningBalance = Math.max(0, currentFinalBalance - netAlertsDelta);
+      const isSeeded = isSeededHistoricalAlert(a);
+      const isDebit = a.role === 'sender';
 
-    if (sortedAlerts.length > 0) {
-      const first = sortedAlerts[0];
-      if (first.balanceAfter !== undefined && first.balanceAfter > 0) {
-        const derivedStart = first.role === 'receiver' 
-          ? Math.max(0, first.balanceAfter - first.amount) 
-          : first.balanceAfter + first.amount;
-        if (derivedStart > 0 && Math.abs(derivedStart - runningBalance) > 1) {
-          runningBalance = derivedStart;
+      let serviceCharge = 0;
+      let vat = 0;
+      let disasterRecovery = 0;
+      let totalDebited = a.amount;
+
+      if (isDebit && a.amount > 0) {
+        if (matchedTx) {
+          const isOwn =
+            Boolean(
+              matchedTx.senderAccount &&
+              matchedTx.recipientAccount &&
+              matchedTx.senderAccount.replace(/\D/g, '') === matchedTx.recipientAccount.replace(/\D/g, '')
+            );
+          const fallback = calculateCbeFee(matchedTx.amount || a.amount, matchedTx.type, isOwn);
+          serviceCharge = matchedTx.serviceCharge ?? fallback.serviceCharge;
+          vat = matchedTx.vat ?? fallback.vat;
+          disasterRecovery = matchedTx.disasterRecovery ?? fallback.disasterRecovery;
+          totalDebited =
+            matchedTx.totalDebited ??
+            Number((a.amount + serviceCharge + vat + disasterRecovery).toFixed(2));
+        } else if (matchedSms && typeof matchedSms.totalDebited === 'number' && matchedSms.totalDebited > 0) {
+          serviceCharge = matchedSms.serviceCharge ?? 0;
+          vat = matchedSms.vat ?? 0;
+          disasterRecovery = matchedSms.disasterRecovery ?? 0;
+          totalDebited = matchedSms.totalDebited;
+        } else if (typeof a.serviceCharge === 'number' && typeof a.totalDebited === 'number') {
+          serviceCharge = a.serviceCharge;
+          vat = a.vat ?? Number((serviceCharge * 0.15).toFixed(2));
+          disasterRecovery = a.disasterRecovery ?? Number((serviceCharge * 0.05).toFixed(2));
+          totalDebited = a.totalDebited;
+        } else if (!isSeeded) {
+          const fallback = calculateCbeFee(a.amount, 'transfer', false);
+          serviceCharge = fallback.serviceCharge;
+          vat = fallback.vat;
+          disasterRecovery = fallback.disasterRecovery;
+          totalDebited = fallback.totalDebited;
         }
       }
+
+      return {
+        alert: a,
+        matchedTx,
+        matchedSms,
+        isSeeded,
+        serviceCharge,
+        vat,
+        disasterRecovery,
+        totalDebited,
+      };
+    });
+
+    // Walk BACKWARDS from the TRUE live current balance over real (non-seeded) transactions
+    // so every real transaction gets a mathematically accurate fallback balance even if old data lacked one.
+    const realIndices: number[] = [];
+    resolvedMeta.forEach((m, idx) => {
+      if (!m.isSeeded) realIndices.push(idx);
+    });
+    const backwardWalkBalanceByIdx = new Map<number, number>();
+    let backCursor = liveCurrentBalance;
+    for (let k = realIndices.length - 1; k >= 0; k--) {
+      const idx = realIndices[k];
+      const meta = resolvedMeta[idx];
+      backwardWalkBalanceByIdx.set(idx, Number(Math.max(0, backCursor).toFixed(2)));
+      if (meta.alert.role === 'sender') {
+        backCursor = Number((backCursor + meta.totalDebited).toFixed(2));
+      } else {
+        backCursor = Number(Math.max(0, backCursor - meta.alert.amount).toFixed(2));
+      }
     }
 
-    // Now compute progressive available balance for every alert strictly following the user's rule:
-    const calculatedAlertItems = sortedAlerts.map(a => {
-      const prevBal = runningBalance;
-      if (a.role === 'receiver') {
-        // EXACT DIRECTIVE: "When user receive the available balance is the previous balance plus the the current received balance."
-        runningBalance = prevBal + a.amount;
+    // Build final alert items with TRUE balances and TRUE fee breakdown in message text
+    const calculatedAlertItems = resolvedMeta.map((meta, idx) => {
+      const a = meta.alert;
+      const isLastReal = realIndices.length > 0 && idx === realIndices[realIndices.length - 1];
+
+      let resolvedBalanceAfter: number;
+      if (meta.isSeeded) {
+        resolvedBalanceAfter =
+          typeof a.balanceAfter === 'number' && !Number.isNaN(a.balanceAfter)
+            ? a.balanceAfter
+            : liveCurrentBalance;
+      } else if (
+        meta.matchedSms &&
+        typeof meta.matchedSms.balance === 'number' &&
+        !Number.isNaN(meta.matchedSms.balance) &&
+        !(meta.matchedSms.balance === 0 && liveCurrentBalance > 0 && isLastReal)
+      ) {
+        resolvedBalanceAfter = meta.matchedSms.balance;
+      } else if (
+        typeof a.balanceAfter === 'number' &&
+        !Number.isNaN(a.balanceAfter) &&
+        (a.balanceAfter > 0 || liveCurrentBalance === 0) &&
+        !(isLastReal && Math.abs(a.balanceAfter - liveCurrentBalance) > 0.01 && !meta.matchedSms)
+      ) {
+        resolvedBalanceAfter = a.balanceAfter;
       } else {
-        runningBalance = Math.max(0, prevBal - a.amount);
+        resolvedBalanceAfter = backwardWalkBalanceByIdx.get(idx) ?? liveCurrentBalance;
       }
-      const calculatedBalanceAfter = runningBalance;
-      const formattedCalcBal = calculatedBalanceAfter.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+      const formattedCalcBal = resolvedBalanceAfter.toLocaleString('en-US', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      });
 
       let fullMsg = a.fullSmsText;
+      const isCbe = a.bankKey === 'cbe' || (a.bankName && a.bankName.toLowerCase().includes('cbe')) || activeBankKey === 'cbe';
+
       if (!fullMsg) {
-        const isCbe = a.bankKey === 'cbe' || (a.bankName && a.bankName.toLowerCase().includes('cbe')) || activeBankKey === 'cbe';
         if (a.role === 'receiver') {
           if (isCbe) {
             const formattedAmt = a.amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -1021,16 +1167,27 @@ export default function TruecallerSimulator({ onBack }: TruecallerSimulatorProps
         } else {
           if (isCbe) {
             const amtStr = a.amount % 1 === 0 ? `${a.amount.toFixed(1)}.` : `${a.amount.toFixed(2)}.`;
-            const totStr = a.amount.toFixed(2);
+            const scStr = meta.serviceCharge.toFixed(2);
+            const vatStr = meta.vat.toFixed(2);
+            const drStr = meta.disasterRecovery.toFixed(2);
+            const totStr = meta.totalDebited.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
             const rCode = (a.txId || 'KNY8V0W9qoyCPX').replace(/[^a-zA-Z0-9]/g, '').slice(-12);
-            fullMsg = `Dear ${a.holderName || curHolderName} A debit transaction of ETB ${amtStr} has occurred on your account ${curMasked}. Service charge of ETB 0.00 and VAT(15%) of 0.0 and Disaster Recovery(5%) of 0.00 with total of ETB${totStr} .Your current balance is ETB${formattedCalcBal}. Thanks for Banking with CBE.\nhttps://mbreceipt.cbe.com.et/v2-hfHCxG${rCode} for feedback:\nhttps://forms.gle/kGNGQpG3mQCCk3iD6`;
+            fullMsg = `Dear ${a.holderName || curHolderName} A debit transaction of ETB ${amtStr} has occurred on your account ${curMasked}. Service charge of ETB ${scStr} and VAT(15%) of ETB${vatStr} and Disaster Recovery(5%) of ${drStr} with total of ETB${totStr} .Your current balance is ETB${formattedCalcBal}. Thanks for Banking with CBE.\nhttps://mbreceipt.cbe.com.et/v2-hfHCxG${rCode} for feedback:\nhttps://forms.gle/kGNGQpG3mQCCk3iD6`;
           } else {
             fullMsg = `Dear ${a.holderName || curHolderName},\nA debit transaction of ETB ${a.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })} has occurred on your Account ${a.fullAccount || curAccount} on ${a.timeString || 'Now'}${a.counterpartyName ? ` to ${a.counterpartyName}` : ''}.\nAvailable Balance: ETB ${formattedCalcBal}.\nTxn Ref: ${a.txId || 'FT269446FP77'}.\nThank you for banking with ${a.bankName || 'CBE'}.`;
           }
         }
       } else {
-        // Dynamically ensure the SMS message text reflects the mathematically accurate available balance
-        fullMsg = updateSmsAvailableBalance(fullMsg, calculatedBalanceAfter);
+        // Ensure message text displays both the TRUE fee/total breakdown AND the TRUE balance
+        if (a.role === 'sender' && !meta.isSeeded && isCbe && a.amount > 0) {
+          fullMsg = updateSmsDebitBreakdown(fullMsg, {
+            serviceCharge: meta.serviceCharge,
+            vat: meta.vat,
+            disasterRecovery: meta.disasterRecovery,
+            totalDebited: meta.totalDebited,
+          });
+        }
+        fullMsg = updateSmsAvailableBalance(fullMsg, resolvedBalanceAfter);
       }
 
       const receiptRef = (a.txId || 'FT26248MK0913').replace(/[^a-zA-Z0-9]/g, '');
@@ -1047,7 +1204,7 @@ export default function TruecallerSimulator({ onBack }: TruecallerSimulatorProps
         timeString: a.timeString || 'Now',
         timestamp: a.timestamp,
         counterpartyName: a.counterpartyName,
-        balanceAfter: calculatedBalanceAfter,
+        balanceAfter: resolvedBalanceAfter,
         txId: a.txId,
         simSlot: 2,
         isSpam: true,
@@ -1107,7 +1264,7 @@ export default function TruecallerSimulator({ onBack }: TruecallerSimulatorProps
         isNow: isNewestItem && (item.timeString === 'Now' || item.timeString?.toLowerCase?.().includes('now'))
       };
     });
-  }, [activeBankKey, alerts, activeAccount, inboxFilterMode, selectedSimSlot]);
+  }, [activeBankKey, alerts, activeAccount, inboxFilterMode, selectedSimSlot, rawAppTransactions]);
 
   // Click on a thread in Google Messages Inbox
   const handleSelectThread = (thread: GoogleMessagesThreadItem) => {
@@ -1285,25 +1442,25 @@ export default function TruecallerSimulator({ onBack }: TruecallerSimulatorProps
     });
   };
 
-  // Explicit Cancel ('X') — the only way (besides Mark as read) to hide the pop-down
+  // Explicit Cancel ('X') — immediately removes the pop-down and never shows another transaction
   const handleDismissPopdown = () => {
+    setIsPopdownVisible(false);
     if (currentAlert) {
       TruecallerService.dismissPopdownAlert(currentAlert.id);
     } else {
       TruecallerService.dismissPopdownAlert(null);
     }
-    setIsPopdownVisible(false);
   };
 
-  // Mark alert read
+  // Mark alert read — immediately removes the pop-down and never shows another transaction
   const handleMarkAsRead = () => {
+    setIsPopdownVisible(false);
     if (currentAlert) {
-      TruecallerService.markAlertAsRead(currentAlert.id);
       setCurrentAlert(prev => prev ? { ...prev, read: true } : null);
+      TruecallerService.markAlertAsRead(currentAlert.id);
       showToast('Marked as read');
-      setTimeout(() => {
-        setIsPopdownVisible(false);
-      }, 450);
+    } else {
+      TruecallerService.dismissPopdownAlert(null);
     }
   };
 

@@ -25,28 +25,29 @@ public class MarkTruecallerReadReceiver extends BroadcastReceiver {
         String alertId = intent.getStringExtra("alertId");
         String reference = intent.getStringExtra("reference");
 
+        NotificationManagerCompat nm = NotificationManagerCompat.from(context);
         if (notifId > 0) {
             try {
-                NotificationManagerCompat.from(context).cancel(notifId);
+                nm.cancel(notifId);
             } catch (Exception ignored) {
             }
-            try {
-                SharedPreferences prefs = context.getSharedPreferences(
-                    IncomingSubAppReceiver.PREFS_NAME,
-                    Context.MODE_PRIVATE
-                );
-                JSONArray activeIds = new JSONArray(
-                    prefs.getString(IncomingSubAppReceiver.KEY_ACTIVE_TC_NOTIF_IDS, "[]")
-                );
-                JSONArray remaining = new JSONArray();
-                for (int i = 0; i < activeIds.length(); i++) {
-                    if (activeIds.optInt(i, -1) != notifId) {
-                        remaining.put(activeIds.get(i));
-                    }
+        }
+        try {
+            SharedPreferences prefs = context.getSharedPreferences(
+                IncomingSubAppReceiver.PREFS_NAME,
+                Context.MODE_PRIVATE
+            );
+            JSONArray activeIds = new JSONArray(
+                prefs.getString(IncomingSubAppReceiver.KEY_ACTIVE_TC_NOTIF_IDS, "[]")
+            );
+            for (int i = 0; i < activeIds.length(); i++) {
+                int id = activeIds.optInt(i, -1);
+                if (id > 0) {
+                    nm.cancel(id);
                 }
-                prefs.edit().putString(IncomingSubAppReceiver.KEY_ACTIVE_TC_NOTIF_IDS, remaining.toString()).apply();
-            } catch (Exception ignored) {
             }
+            prefs.edit().putString(IncomingSubAppReceiver.KEY_ACTIVE_TC_NOTIF_IDS, "[]").apply();
+        } catch (Exception ignored) {
         }
 
         TruecallerOverlayService.hideAndClearOverlay(context);

@@ -364,9 +364,7 @@ export default function App() {
       // Also drain offline native incoming alerts, marked-read, & explicit dismiss actions for standalone Truecaller & Phone APKs
       try {
         const tcBridge = await SubAppInstallService.drainNativeSubAppBridge('truecaller');
-        for (const rec of tcBridge.records) {
-          TruecallerService.applyNativeIncomingAlert(rec);
-        }
+        // Record read & dismissed actions first so older/already-handled alerts never pop down
         if (tcBridge.readIds.length > 0) {
           for (const readItem of tcBridge.readIds) {
             const targetId = readItem?.alertId || readItem?.reference;
@@ -376,6 +374,25 @@ export default function App() {
           }
         }
         if (tcBridge.dismissedIds.length > 0) {
+          for (const dismItem of tcBridge.dismissedIds) {
+            const targetId = dismItem?.alertId || dismItem?.reference;
+            TruecallerService.dismissPopdownAlert(targetId || null, { fromNative: true });
+          }
+        }
+        const totalTcRecs = tcBridge.records.length;
+        for (let i = 0; i < totalTcRecs; i++) {
+          const rec = tcBridge.records[i];
+          const isLatest = i === totalTcRecs - 1;
+          TruecallerService.applyNativeIncomingAlert(rec, { activatePopdown: isLatest });
+        }
+        // Re-apply explicit dismiss/read if the drained latest record itself was dismissed/read natively
+        if (totalTcRecs > 0 && (tcBridge.readIds.length > 0 || tcBridge.dismissedIds.length > 0)) {
+          for (const readItem of tcBridge.readIds) {
+            const targetId = readItem?.alertId || readItem?.reference;
+            if (targetId) {
+              TruecallerService.markAlertAsRead(targetId, { fromNative: true });
+            }
+          }
           for (const dismItem of tcBridge.dismissedIds) {
             const targetId = dismItem?.alertId || dismItem?.reference;
             TruecallerService.dismissPopdownAlert(targetId || null, { fromNative: true });
