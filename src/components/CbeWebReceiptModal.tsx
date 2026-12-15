@@ -56,9 +56,15 @@ import {
   ArrowDown,
   ArrowRight
 } from 'lucide-react';
+import { Capacitor } from '@capacitor/core';
 import { PhoneSettingsService, BrowserHeaderType } from '../services/phoneSettingsService';
 import { SystemBarsService } from '../services/systemBarsService';
-import { checkIsIOS, dataUrlToBlob } from '../services/receiptScreenshotService';
+import {
+  checkIsIOS,
+  dataUrlToBlob,
+  saveDeviceFileToCbeFolder,
+  CBE_SCREENSHOT_FOLDER,
+} from '../services/receiptScreenshotService';
 import {
   WebReceiptUrlPayload,
   RealBrowserTargetMode,
@@ -1050,7 +1056,28 @@ export const CbeWebReceiptModal: React.FC<CbeWebReceiptModalProps> = ({
         pdf.addImage(imgData2, 'PNG', startX2, marginY, renderWidth2, renderHeight2, undefined, 'FAST');
       }
 
-      pdf.save(`CBE_Customer_Receipt_${receiptData.refId || 'FT'}.pdf`);
+      const pdfFileName = `CBE_Customer_Receipt_${receiptData.refId || 'FT'}.pdf`;
+      let savedNatively = false;
+      if (Capacitor.isNativePlatform()) {
+        try {
+          const pdfDataUri = pdf.output('datauristring');
+          const nativeSave = await saveDeviceFileToCbeFolder({
+            base64Data: pdfDataUri,
+            fileName: pdfFileName,
+            mimeType: 'application/pdf',
+            mediaType: 'file',
+          });
+          if (nativeSave.saved) {
+            savedNatively = true;
+            showBarsToast(`PDF saved to ${nativeSave.folder || CBE_SCREENSHOT_FOLDER}`);
+          }
+        } catch (nativeErr) {
+          console.warn('Native PDF folder save note:', nativeErr);
+        }
+      }
+      if (!savedNatively) {
+        pdf.save(pdfFileName);
+      }
 
       setDownloadSuccess(true);
       setTimeout(() => setDownloadSuccess(false), 3000);
@@ -1093,26 +1120,47 @@ export const CbeWebReceiptModal: React.FC<CbeWebReceiptModalProps> = ({
         windowHeight: targetHeight,
       });
       const imgData = canvas.toDataURL('image/png');
-      const isIos = checkIsIOS();
-      if (isIos) {
-        const blob = dataUrlToBlob(imgData);
-        const filename = `CBE_Customer_Receipt_${receiptData.refId || 'FT'}.png`;
-        const file = new File([blob], filename, { type: 'image/png' });
-        if (typeof navigator !== 'undefined' && navigator.canShare && navigator.canShare({ files: [file] })) {
-          try {
-            await navigator.share({
-              files: [file],
-              title: `CBE Customer Receipt`,
-            });
-          } catch {}
+      const pngFileName = `CBE_Customer_Receipt_${receiptData.refId || 'FT'}.png`;
+
+      let savedNatively = false;
+      if (Capacitor.isNativePlatform()) {
+        try {
+          const nativeSave = await saveDeviceFileToCbeFolder({
+            base64Data: imgData,
+            fileName: pngFileName,
+            mimeType: 'image/png',
+            mediaType: 'image',
+          });
+          if (nativeSave.saved) {
+            savedNatively = true;
+            showBarsToast(`Image saved to ${nativeSave.folder || CBE_SCREENSHOT_FOLDER}`);
+          }
+        } catch (nativeErr) {
+          console.warn('Native PNG folder save note:', nativeErr);
         }
-      } else {
-        const link = document.createElement('a');
-        link.href = imgData;
-        link.download = `CBE_Customer_Receipt_${receiptData.refId || 'FT'}.png`;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
+      }
+
+      if (!savedNatively) {
+        const isIos = checkIsIOS();
+        if (isIos) {
+          const blob = dataUrlToBlob(imgData);
+          const file = new File([blob], pngFileName, { type: 'image/png' });
+          if (typeof navigator !== 'undefined' && navigator.canShare && navigator.canShare({ files: [file] })) {
+            try {
+              await navigator.share({
+                files: [file],
+                title: `CBE Customer Receipt`,
+              });
+            } catch {}
+          }
+        } else {
+          const link = document.createElement('a');
+          link.href = imgData;
+          link.download = pngFileName;
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+        }
       }
 
       setDownloadSuccess(true);

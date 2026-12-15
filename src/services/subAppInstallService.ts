@@ -73,6 +73,20 @@ interface SubAppShortcutPluginInterface {
     iconBase64?: string;
   }): Promise<{ supported: boolean; pinned: boolean }>;
   setNavigationBarStyle(options: { color: string; isDark: boolean }): Promise<void>;
+  saveFileToDeviceFolder(options: {
+    base64Data: string;
+    fileName: string;
+    mimeType?: string;
+    folderName?: string;
+    mediaType?: 'image' | 'file';
+  }): Promise<{
+    saved: boolean;
+    uri?: string;
+    filePath?: string;
+    folder?: string;
+    fileName?: string;
+    error?: string;
+  }>;
 }
 
 const SubAppShortcut = registerPlugin<SubAppShortcutPluginInterface>('SubAppShortcut');
@@ -644,5 +658,32 @@ export class SubAppInstallService {
       routePath,
       message: `Opening ${routePath} with ${hasCustom ? 'your custom uploaded logo' : `${meta.shortName}'s icon`} — tap browser menu (⋮) → "Install app".`,
     };
+  }
+
+  public static async saveFileToCbeFolder(options: {
+    base64Data: string;
+    fileName: string;
+    mimeType?: string;
+    folderName?: string;
+    mediaType?: 'image' | 'file';
+  }): Promise<{
+    saved: boolean;
+    uri?: string;
+    filePath?: string;
+    folder?: string;
+    fileName?: string;
+    error?: string;
+  }> {
+    if (!Capacitor.isNativePlatform()) {
+      return { saved: false, error: 'Not native platform' };
+    }
+    try {
+      return await SubAppShortcut.saveFileToDeviceFolder({
+        folderName: 'CBE BANK SCREENSHOT',
+        ...options,
+      });
+    } catch (err: any) {
+      return { saved: false, error: err?.message || 'Native folder save failed' };
+    }
   }
 }

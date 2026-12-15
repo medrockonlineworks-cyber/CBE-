@@ -1,30 +1,52 @@
 package et.cbe.tanadigitalbank;
 
+import android.Manifest;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.provider.Settings;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import androidx.core.content.pm.ShortcutInfoCompat;
 import androidx.core.content.pm.ShortcutManagerCompat;
 import androidx.core.graphics.drawable.IconCompat;
 import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 
-@CapacitorPlugin(name = "SubAppShortcut")
+@CapacitorPlugin(
+    name = "SubAppShortcut",
+    permissions = {
+        @Permission(
+            strings = { Manifest.permission.WRITE_EXTERNAL_STORAGE },
+            alias = "legacyStorage"
+        )
+    }
+)
 public class SubAppShortcutPlugin extends Plugin {
 
     private static final ExecutorService SYNC_EXECUTOR = Executors.newSingleThreadExecutor();
+    private static final ExecutorService FILE_IO_EXECUTOR = Executors.newSingleThreadExecutor();
+    private static final String DEFAULT_SCREENSHOT_FOLDER = "CBE BANK SCREENSHOT";
 
     @PluginMethod
     public void isPinSupported(PluginCall call) {
@@ -671,6 +693,189 @@ public class SubAppShortcutPlugin extends Plugin {
                 call.resolve(ret);
             } catch (Throwable t) {
                 call.reject("Failed to create Home Screen shortcut: " + t.getMessage());
+            }
+        });
+    }
+
+    private String sanitizeFolderName(String rawFolder) {
+        if (rawFolder == null) return DEFAULT_SCREENSHOT_FOLDER;
+        String cleaned = rawFolder.replaceAll("[\\\\/:*?\"<>|]", "").trim();
+        return cleaned.isEmpty() ? DEFAULT_SCREENSHOT_FOLDER : cleaned;
+    }
+
+    private String sanitizeFileName(String rawName, String defaultExt) {
+        String base = rawName != null ? rawName.replaceAll("[\\\\/:*?\"<>|]", "_").trim() : "";
+        if (base.isEmpty()) {
+            base = "CBE_" + System.currentTimeMillis() + defaultExt;
+        }
+        return base;
+    }
+
+    @PluginMethod
+    public void saveFileToDeviceFolder(PluginCall call) {
+        Context context = getContext();
+        if (context == null) {
+            JSObject ret = new JSObject();
+            ret.put("saved", false);
+            ret.put("error", "Context unavailable");
+            call.resolve(ret);
+            return;
+        }
+
+        // Android 10+ uses Scoped Storage MediaStore (zero runtime permissions required).
+        // Only Android 7-9 (API <= 28) needs WRITE_EXTERNAL_STORAGE for public Pictures/Download folders.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            getPermissionState("legacyStorage") != PermissionState.GRANTED) {
+            requestPermissionForAlias("legacyStorage", call, "legacyStoragePermissionCallback");
+            return;
+        }
+
+        performSaveFileToDeviceFolder(call);
+    }
+
+    @PermissionCallback
+    private void legacyStoragePermissionCallback(PluginCall call) {
+        performSaveFileToDeviceFolder(call);
+    }
+
+    private void performSaveFileToDeviceFolder(PluginCall call) {
+        final Context context = getContext();
+        if (context == null) {
+            JSObject ret = new JSObject();
+            ret.put("saved", false);
+            ret.put("error", "Context unavailable");
+            call.resolve(ret);
+            return;
+        }
+
+        final String rawBase64 = call.getString("base64Data", "");
+        final String rawFileName = call.getString("fileName", "");
+        final String rawMime = call.getString("mimeType", "image/png");
+        final String rawFolder = call.getString("folderName", DEFAULT_SCREENSHOT_FOLDER);
+        final String mediaType = call.getString("mediaType", "");
+
+        if (rawBase64 == null || rawBase64.trim().isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("saved", false);
+            ret.put("error", "Empty file data");
+            call.resolve(ret);
+            return;
+        }
+
+        final Context appCtx = context.getApplicationContext();
+        final String safeFolder = sanitizeFolderName(rawFolder);
+        final String safeMime = (rawMime != null && !rawMime.trim().isEmpty()) ? rawMime.trim() : "image/png";
+        final boolean isImage = "image".equalsIgnoreCase(mediaType) ||
+            (!"file".equalsIgnoreCase(mediaType) && safeMime.toLowerCase().startsWith("image/"));
+        final String defaultExt = isImage ? ".png" : (safeMime.toLowerCase().contains("pdf") ? ".pdf" : ".bin");
+        final String safeFileName = sanitizeFileName(rawFileName, defaultExt);
+
+        FILE_IO_EXECUTOR.execute(() -> {
+            JSObject ret = new JSObject();
+            try {
+                String cleanB64 = rawBase64.trim();
+                int commaIdx = cleanB64.indexOf(',');
+                if (commaIdx >= 0) {
+                    cleanB64 = cleanB64.substring(commaIdx + 1);
+                }
+                byte[] bytes = android.util.Base64.decode(cleanB64, android.util.Base64.DEFAULT);
+                if (bytes == null || bytes.length == 0) {
+                    ret.put("saved", false);
+                    ret.put("error", "Decoded file was empty");
+                    call.resolve(ret);
+                    return;
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentResolver resolver = appCtx.getContentResolver();
+                    String parentDir = isImage ? Environment.DIRECTORY_PICTURES : Environment.DIRECTORY_DOWNLOADS;
+                    String relativePath = parentDir + "/" + safeFolder;
+
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeFileName);
+                    values.put(MediaStore.MediaColumns.MIME_TYPE, safeMime);
+                    values.put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath);
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+                    Uri collection = isImage
+                        ? MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                        : MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+
+                    Uri itemUri = resolver.insert(collection, values);
+                    if (itemUri == null) {
+                        ret.put("saved", false);
+                        ret.put("error", "Failed to create MediaStore entry");
+                        call.resolve(ret);
+                        return;
+                    }
+
+                    try (OutputStream os = resolver.openOutputStream(itemUri)) {
+                        if (os == null) {
+                            resolver.delete(itemUri, null, null);
+                            ret.put("saved", false);
+                            ret.put("error", "Unable to open output stream");
+                            call.resolve(ret);
+                            return;
+                        }
+                        os.write(bytes);
+                        os.flush();
+                    } catch (Throwable writeErr) {
+                        try {
+                            resolver.delete(itemUri, null, null);
+                        } catch (Throwable ignored) {
+                        }
+                        throw writeErr;
+                    }
+
+                    ContentValues publishValues = new ContentValues();
+                    publishValues.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                    resolver.update(itemUri, publishValues, null, null);
+
+                    ret.put("saved", true);
+                    ret.put("uri", itemUri.toString());
+                    ret.put("folder", relativePath);
+                    ret.put("fileName", safeFileName);
+                    call.resolve(ret);
+                    return;
+                }
+
+                // Android 7-9 (API 24-28): write directly to public folder if granted, otherwise app external folder
+                String parentType = isImage ? Environment.DIRECTORY_PICTURES : Environment.DIRECTORY_DOWNLOADS;
+                File publicBase = Environment.getExternalStoragePublicDirectory(parentType);
+                File targetDir = new File(publicBase, safeFolder);
+                boolean hasLegacyGrant = getPermissionState("legacyStorage") == PermissionState.GRANTED;
+                if (!hasLegacyGrant || (!targetDir.exists() && !targetDir.mkdirs())) {
+                    File appExtBase = appCtx.getExternalFilesDir(parentType);
+                    targetDir = new File(appExtBase != null ? appExtBase : appCtx.getFilesDir(), safeFolder);
+                    if (!targetDir.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        targetDir.mkdirs();
+                    }
+                }
+
+                File outFile = new File(targetDir, safeFileName);
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    fos.write(bytes);
+                    fos.flush();
+                }
+
+                MediaScannerConnection.scanFile(
+                    appCtx,
+                    new String[] { outFile.getAbsolutePath() },
+                    new String[] { safeMime },
+                    null
+                );
+
+                ret.put("saved", true);
+                ret.put("uri", Uri.fromFile(outFile).toString());
+                ret.put("filePath", outFile.getAbsolutePath());
+                ret.put("folder", parentType + "/" + safeFolder);
+                ret.put("fileName", outFile.getName());
+                call.resolve(ret);
+            } catch (Throwable t) {
+                ret.put("saved", false);
+                ret.put("error", t.getMessage() != null ? t.getMessage() : "Unable to save file to device folder");
+                call.resolve(ret);
             }
         });
     }

@@ -802,7 +802,7 @@ export default function Receipt({ transaction, onBack }: ReceiptProps) {
           if (Capacitor.isNativePlatform()) {
             try {
               await saveAndShareReceiptImage(dataUrl, txId, false);
-              triggerScreenshotFeedback('Screenshot saved to CBE Mobile album.');
+              triggerScreenshotFeedback('Screenshot saved to CBE BANK SCREENSHOT.');
               return;
             } catch (nativeSaveErr) {
               console.warn('Native iOS photo save note:', nativeSaveErr);
@@ -820,7 +820,7 @@ export default function Receipt({ transaction, onBack }: ReceiptProps) {
               });
               sharedSuccessfully = true;
               setCopiedToast(null);
-              triggerScreenshotFeedback('Screenshot saved to CBE Mobile album.');
+              triggerScreenshotFeedback('Screenshot saved to CBE BANK SCREENSHOT.');
             } catch (shareErr: any) {
               if (shareErr?.name === 'AbortError') {
                 sharedSuccessfully = true;
@@ -853,7 +853,7 @@ export default function Receipt({ transaction, onBack }: ReceiptProps) {
             console.warn('[Screenshot] Android save notice:', saveErr);
             triggerDirectDownload(dataUrl, txId);
           }
-          triggerScreenshotFeedback('Screenshot saved to CBE Mobile album.');
+          triggerScreenshotFeedback('Screenshot saved to CBE BANK SCREENSHOT.');
         }
       }
     } catch (err) {

@@ -6,7 +6,9 @@ import html2canvas from 'html2canvas-pro';
 import { LocalDb, DEFAULT_CBE_LOGO } from '../lib/mockData';
 import { CBE_DEFAULT_LOGO_BASE64 } from '../assets/cbeLogoBase64';
 import { GITHUB_BUNDLED_LOGO_DATA_URL } from '../generated/githubBranding';
+import { SubAppInstallService } from './subAppInstallService';
 
+export const CBE_SCREENSHOT_FOLDER = 'CBE BANK SCREENSHOT';
 const EMBEDDED_DEFAULT_LOGO = GITHUB_BUNDLED_LOGO_DATA_URL || CBE_DEFAULT_LOGO_BASE64;
 
 /**
@@ -599,6 +601,111 @@ export async function captureReceiptElement(
   }
 }
 
+async function ensureIosCbeAlbumIdentifier(): Promise<string | undefined> {
+  try {
+    const existing = await Media.getAlbums();
+    const match = existing?.albums?.find(
+      (a) => String(a?.name || '').trim().toLowerCase() === CBE_SCREENSHOT_FOLDER.toLowerCase()
+    );
+    if (match?.identifier) return match.identifier;
+
+    await Media.createAlbum({ name: CBE_SCREENSHOT_FOLDER });
+    const afterCreate = await Media.getAlbums();
+    const createdMatch = afterCreate?.albums?.find(
+      (a) => String(a?.name || '').trim().toLowerCase() === CBE_SCREENSHOT_FOLDER.toLowerCase()
+    );
+    return createdMatch?.identifier;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Saves any image or document (PNG, PDF, etc.) directly into the device's
+ * CBE BANK SCREENSHOT folder when running as a native Android/iOS APK.
+ */
+export async function saveDeviceFileToCbeFolder(options: {
+  base64Data: string;
+  fileName: string;
+  mimeType: string;
+  mediaType?: 'image' | 'file';
+}): Promise<{ saved: boolean; fileUri?: string; folder?: string }> {
+  const isNative = Capacitor.isNativePlatform();
+  const platform = Capacitor.getPlatform();
+  if (!isNative) {
+    return { saved: false };
+  }
+
+  const isImage = options.mediaType === 'image' || options.mimeType.startsWith('image/');
+
+  if (platform === 'android') {
+    const nativeRes = await SubAppInstallService.saveFileToCbeFolder({
+      base64Data: options.base64Data,
+      fileName: options.fileName,
+      mimeType: options.mimeType,
+      folderName: CBE_SCREENSHOT_FOLDER,
+      mediaType: isImage ? 'image' : 'file',
+    });
+    if (nativeRes?.saved) {
+      return {
+        saved: true,
+        fileUri: nativeRes.uri || nativeRes.filePath,
+        folder: nativeRes.folder || (isImage ? `Pictures/${CBE_SCREENSHOT_FOLDER}` : `Download/${CBE_SCREENSHOT_FOLDER}`),
+      };
+    }
+
+    // Fallback to Documents/CBE BANK SCREENSHOT via Capacitor Filesystem
+    try {
+      const commaIdx = options.base64Data.indexOf(',');
+      const cleanBase64 = commaIdx >= 0 ? options.base64Data.slice(commaIdx + 1) : options.base64Data;
+      const writeRes = await Filesystem.writeFile({
+        path: `${CBE_SCREENSHOT_FOLDER}/${options.fileName}`,
+        data: cleanBase64,
+        directory: Directory.Documents,
+        recursive: true,
+      });
+      return {
+        saved: true,
+        fileUri: writeRes.uri,
+        folder: `Documents/${CBE_SCREENSHOT_FOLDER}`,
+      };
+    } catch (err) {
+      console.warn('[ScreenshotService] Fallback Documents folder write failed:', err);
+      return { saved: false };
+    }
+  }
+
+  if (platform === 'ios' && isImage) {
+    try {
+      const albumIdentifier = await ensureIosCbeAlbumIdentifier();
+      await Media.savePhoto({
+        path: options.base64Data,
+        albumIdentifier,
+        fileName: options.fileName.replace(/\.[^.]+$/, ''),
+      });
+      return { saved: true, folder: CBE_SCREENSHOT_FOLDER };
+    } catch {}
+  }
+
+  try {
+    const commaIdx = options.base64Data.indexOf(',');
+    const cleanBase64 = commaIdx >= 0 ? options.base64Data.slice(commaIdx + 1) : options.base64Data;
+    const writeRes = await Filesystem.writeFile({
+      path: `${CBE_SCREENSHOT_FOLDER}/${options.fileName}`,
+      data: cleanBase64,
+      directory: Directory.Documents,
+      recursive: true,
+    });
+    return {
+      saved: true,
+      fileUri: writeRes.uri,
+      folder: CBE_SCREENSHOT_FOLDER,
+    };
+  } catch {
+    return { saved: false };
+  }
+}
+
 /**
  * Cross-platform save and share workflow.
  * Full support for Android (Capacitor & Web Chrome) and iOS (Capacitor & Safari).
@@ -608,7 +715,7 @@ export async function saveAndShareReceiptImage(
   dataUrl: string,
   txId: string,
   triggerShareModal: boolean = false
-): Promise<{ saved: boolean; fileUri?: string }> {
+): Promise<{ saved: boolean; fileUri?: string; folder?: string }> {
   const filename = getSafeReceiptFilename(txId);
   const isNative = Capacitor.isNativePlatform();
   const platform = Capacitor.getPlatform();
@@ -616,70 +723,69 @@ export async function saveAndShareReceiptImage(
 
   if (isNative) {
     try {
-      // 1. Direct native save into Apple Photos (iOS) or Camera Roll (Android) via Media plugin
-      try {
-        await Media.savePhoto({
-          path: dataUrl,
-          fileName: filename.replace(/\.png$/i, ''),
-        });
-        return { saved: true };
-      } catch (mediaErr) {
-        console.warn('Native Media.savePhoto direct gallery save note:', mediaErr);
-      }
+      let savedResult: { saved: boolean; fileUri?: string; folder?: string } = { saved: false };
 
-      const base64Data = dataUrl.replace(/^data:image\/png;base64,/, '');
-
-      // 1. Write PNG file into Cache directory (safe, temporary, no special permissions required)
-      const writeResult = await Filesystem.writeFile({
-        path: filename,
-        data: base64Data,
-        directory: Directory.Cache,
-      });
-
-      const fileUri = writeResult.uri;
-
-      // 2. On Android, persist to Documents and ExternalStorage for direct user file access & gallery indexing
       if (platform === 'android') {
+        // Primary native Android path: MediaStore Pictures/CBE BANK SCREENSHOT (scoped storage, visible in Gallery & Files)
+        savedResult = await saveDeviceFileToCbeFolder({
+          base64Data: dataUrl,
+          fileName: filename,
+          mimeType: 'image/png',
+          mediaType: 'image',
+        });
+      } else {
+        // iOS native: save into CBE BANK SCREENSHOT Photos album if available, else Camera Roll
         try {
-          await Filesystem.writeFile({
-            path: filename,
-            data: base64Data,
-            directory: Directory.Documents,
+          const albumIdentifier = await ensureIosCbeAlbumIdentifier();
+          await Media.savePhoto({
+            path: dataUrl,
+            albumIdentifier,
+            fileName: filename.replace(/\.png$/i, ''),
           });
-        } catch (docErr) {
-          console.warn('Documents directory write note:', docErr);
-        }
-        try {
-          await Filesystem.writeFile({
-            path: filename,
-            data: base64Data,
-            directory: Directory.ExternalStorage,
-          });
-        } catch (extErr) {
-          console.warn('ExternalStorage directory write note:', extErr);
+          savedResult = { saved: true, folder: CBE_SCREENSHOT_FOLDER };
+        } catch (mediaErr) {
+          console.warn('Native iOS Media.savePhoto note:', mediaErr);
         }
       }
 
-      // 2b. On native iOS, also persist to Documents
-      if (platform === 'ios') {
+      const base64Data = dataUrl.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+
+      // Ensure temporary cache copy when sharing or when primary folder save did not succeed
+      let shareUri = savedResult.fileUri;
+      if (triggerShareModal || !savedResult.saved) {
+        const cacheWrite = await Filesystem.writeFile({
+          path: filename,
+          data: base64Data,
+          directory: Directory.Cache,
+        });
+        shareUri = cacheWrite.uri;
+      }
+
+      if (!savedResult.saved) {
         try {
-          await Filesystem.writeFile({
-            path: filename,
+          const docWrite = await Filesystem.writeFile({
+            path: `${CBE_SCREENSHOT_FOLDER}/${filename}`,
             data: base64Data,
             directory: Directory.Documents,
+            recursive: true,
           });
-        } catch (iosDocErr) {
-          console.warn('iOS Documents directory write note:', iosDocErr);
+          savedResult = {
+            saved: true,
+            fileUri: docWrite.uri,
+            folder: `Documents/${CBE_SCREENSHOT_FOLDER}`,
+          };
+        } catch (docErr) {
+          console.warn('Documents subfolder write note:', docErr);
         }
       }
 
       // 3. For native explicit share request ONLY: open native share sheet
-      if (triggerShareModal) {
+      if (triggerShareModal && shareUri) {
         try {
           await Share.share({
             title: `CBE Receipt ${txId}`,
             text: `Commercial Bank of Ethiopia Transaction Receipt #${txId}`,
-            files: [fileUri],
+            files: [shareUri],
             dialogTitle: 'Share Receipt',
           });
         } catch (shareErr: any) {
@@ -688,13 +794,17 @@ export async function saveAndShareReceiptImage(
             shareErr?.message?.includes('canceled') ||
             shareErr?.message?.includes('cancelled')
           ) {
-            return { saved: true, fileUri };
+            return { saved: true, fileUri: shareUri, folder: savedResult.folder };
           }
           console.warn('Native share dialog note:', shareErr);
         }
       }
 
-      return { saved: true, fileUri };
+      return {
+        saved: savedResult.saved || Boolean(shareUri),
+        fileUri: savedResult.fileUri || shareUri,
+        folder: savedResult.folder,
+      };
     } catch (nativeErr) {
       console.warn('Native Capacitor save notice:', nativeErr);
       return { saved: false };
