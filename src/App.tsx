@@ -148,12 +148,14 @@ class ViewErrorBoundary extends React.Component<ViewErrorBoundaryProps, ViewErro
 
   handleReset = () => {
     try {
-      localStorage.removeItem('google_messages_custom_threads');
-      localStorage.removeItem('bank_sms_messages_v6');
-      localStorage.removeItem('bank_sms_accounts_v6');
-      localStorage.removeItem('bank_sms_active_account');
-      localStorage.removeItem('tana_caller_transactions_v5');
-      localStorage.removeItem('tana_caller_accounts_v4');
+      if (this.props.viewName === 'Messages' || this.props.viewName === 'Truecaller' || this.props.viewName === 'Phone') {
+        localStorage.removeItem('google_messages_custom_threads');
+        localStorage.removeItem('bank_sms_messages_v6');
+        localStorage.removeItem('bank_sms_accounts_v6');
+        localStorage.removeItem('bank_sms_active_account');
+        localStorage.removeItem('tana_caller_transactions_v5');
+        localStorage.removeItem('tana_caller_accounts_v4');
+      }
     } catch {}
     this.setState({ hasError: false, error: null });
   };
@@ -1588,7 +1590,12 @@ export default function App() {
         }`}>
           
           {!lockedSubAppView && activeView === 'auth' && (
-            <Auth onLoginSuccess={handleLoginSuccess} />
+            <ViewErrorBoundary
+              viewName="CBE Sign In"
+              onBack={() => navigateTo('auth', 'home')}
+            >
+              <Auth onLoginSuccess={handleLoginSuccess} />
+            </ViewErrorBoundary>
           )}
 
           {activeView === 'webreceipt' && (
@@ -1612,84 +1619,99 @@ export default function App() {
           )}
 
           {!lockedSubAppView && activeView === 'main' && (
-            <div className="flex-1 flex flex-col h-full w-full overflow-hidden relative">
+            <ViewErrorBoundary
+              viewName="CBE Mobile Banking"
+              onBack={() => navigateTo('main', 'home')}
+            >
+              <div className="flex-1 flex flex-col h-full w-full overflow-hidden relative">
 
-              {/* Main Tab Content: Home, Transfer, Payments, History, Profile */}
-              <div className="flex-1 min-h-0 w-full relative flex flex-col overflow-hidden">
-                {renderTabContent()}
-              </div>
+                {/* Main Tab Content: Home, Transfer, Payments, History, Profile */}
+                <div className="flex-1 min-h-0 w-full relative flex flex-col overflow-hidden">
+                  {renderTabContent()}
+                </div>
 
-              {/* Bottom navigation for secondary sub-tabs (payments, profile) */}
-              {activeTab !== 'home' && activeTab !== 'history' && activeTab !== 'transfer' && (
-                <Navigation 
-                  activeTab={activeTab}
-                  onChangeTab={(tab) => {
-                    setActiveTab(tab);
-                    try {
-                      window.history.pushState({ view: 'main', tab }, '', window.location.pathname);
-                    } catch {}
-                    // Quick refresh of session model when tab changes
-                    if (currentUser) {
-                      const users = LocalDb.getUsers();
-                      const match = users.find(u => u.id === currentUser.id);
-                      if (match) {
-                        setCurrentUser(match);
+                {/* Bottom navigation for secondary sub-tabs (payments, profile) */}
+                {activeTab !== 'home' && activeTab !== 'history' && activeTab !== 'transfer' && (
+                  <Navigation 
+                    activeTab={activeTab}
+                    onChangeTab={(tab) => {
+                      setActiveTab(tab);
+                      try {
+                        window.history.pushState({ view: 'main', tab }, '', window.location.pathname);
+                      } catch {}
+                      // Quick refresh of session model when tab changes
+                      if (currentUser) {
+                        const users = LocalDb.getUsers();
+                        const match = users.find(u => u.id === currentUser.id);
+                        if (match) {
+                          setCurrentUser(match);
+                        }
                       }
-                    }
-                  }}
-                  currentUser={currentUser || undefined}
-                  onOpenAdmin={() => navigateTo('admin', 'profile')}
-                  showScanQr={false}
-                />
-              )}
+                    }}
+                    currentUser={currentUser || undefined}
+                    onOpenAdmin={() => navigateTo('admin', 'profile')}
+                    showScanQr={false}
+                  />
+                )}
 
-              {/* Bottom Safe Area Pure White Base for iPhone */}
-              <div 
-                className="fixed bottom-0 inset-x-0 h-[max(env(safe-area-inset-bottom,0px),0px)] bg-white pointer-events-none z-30"
-                aria-hidden="true"
-              />
-            </div>
+                {/* Bottom Safe Area Pure White Base for iPhone */}
+                <div 
+                  className="fixed bottom-0 inset-x-0 h-[max(env(safe-area-inset-bottom,0px),0px)] bg-white pointer-events-none z-30"
+                  aria-hidden="true"
+                />
+              </div>
+            </ViewErrorBoundary>
           )}
 
           {!lockedSubAppView && activeView === 'receipt' && selectedTransaction && (
-            <div className="flex-1 flex flex-col h-full w-full overflow-hidden relative bg-white">
-              <div className="flex-1 min-h-0 w-full overflow-hidden relative bg-white">
-                <Receipt 
-                  transaction={selectedTransaction}
-                  onBack={() => {
-                    const savedActiveId = localStorage.getItem('tana_active_user_id') || currentUser?.id || 'user_1';
-                    const users = LocalDb.getUsers();
-                    const match = users.find(u => u.id === savedActiveId);
-                    if (match) {
-                      setCurrentUser({ ...match });
-                    }
-                    setActiveView('main');
-                    setActiveTab('home');
-                    setSelectedTransaction(null);
-                    setAutoSyncAfterReceipt(true);
-                    try {
-                      window.history.pushState({ view: 'main', tab: 'home' }, '', '/');
-                    } catch {}
-                  }}
-                />
+            <ViewErrorBoundary
+              viewName="Receipt"
+              onBack={() => navigateTo('main', 'home')}
+            >
+              <div className="flex-1 flex flex-col h-full w-full overflow-hidden relative bg-white">
+                <div className="flex-1 min-h-0 w-full overflow-hidden relative bg-white">
+                  <Receipt 
+                    transaction={selectedTransaction}
+                    onBack={() => {
+                      const savedActiveId = localStorage.getItem('tana_active_user_id') || currentUser?.id || 'user_1';
+                      const users = LocalDb.getUsers();
+                      const match = users.find(u => u.id === savedActiveId);
+                      if (match) {
+                        setCurrentUser({ ...match });
+                      }
+                      setActiveView('main');
+                      setActiveTab('home');
+                      setSelectedTransaction(null);
+                      setAutoSyncAfterReceipt(true);
+                      try {
+                        window.history.pushState({ view: 'main', tab: 'home' }, '', '/');
+                      } catch {}
+                    }}
+                  />
+                </div>
               </div>
-            </div>
+            </ViewErrorBoundary>
           )}
 
           {!lockedSubAppView && activeView === 'admin' && currentUser && (
-            <AdminPanel 
-              currentUser={currentUser}
-              onBack={() => {
-                // Refresh profile data just in case admin updated their parameters
-                const users = LocalDb.getUsers();
-                const match = users.find(u => u.id === currentUser.id);
-                if (match) {
-                  setCurrentUser(match);
-                }
-                setActiveView('main');
-                setActiveTab('profile');
-              }}
-            />
+            <ViewErrorBoundary
+              viewName="Admin Panel"
+              onBack={() => navigateTo('main', 'profile')}
+            >
+              <AdminPanel 
+                currentUser={currentUser}
+                onBack={() => {
+                  // Refresh profile data just in case admin updated their parameters
+                  const users = LocalDb.getUsers();
+                  const match = users.find(u => u.id === currentUser.id);
+                  if (match) {
+                    setCurrentUser(match);
+                  }
+                  setActiveView('main');
+                  setActiveTab('profile');
+                }}
+              />
+            </ViewErrorBoundary>
           )}
 
           {activeView === 'sms' && (

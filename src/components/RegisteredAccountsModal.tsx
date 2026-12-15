@@ -59,17 +59,17 @@ export const RegisteredAccountsModal: React.FC<RegisteredAccountsModalProps> = (
 
     // Filter by tab
     if (activeTab === 'cbe') {
-      list = list.filter(acc => 
-        acc.bankName.toLowerCase().includes('commercial bank') || 
-        acc.bankName.toLowerCase().includes('cbe')
-      );
+      list = list.filter(acc => {
+        const bank = String(acc?.bankName || '').toLowerCase();
+        return bank.includes('commercial bank') || bank.includes('cbe');
+      });
     } else if (activeTab === 'other') {
-      list = list.filter(acc => 
-        !acc.bankName.toLowerCase().includes('commercial bank') && 
-        !acc.bankName.toLowerCase().includes('cbe')
-      );
+      list = list.filter(acc => {
+        const bank = String(acc?.bankName || '').toLowerCase();
+        return !bank.includes('commercial bank') && !bank.includes('cbe');
+      });
     } else if (activeTab === 'verified') {
-      list = list.filter(acc => acc.isVerified);
+      list = list.filter(acc => Boolean(acc?.isVerified));
     }
 
     // Filter by search query
@@ -77,10 +77,10 @@ export const RegisteredAccountsModal: React.FC<RegisteredAccountsModalProps> = (
       const q = searchQuery.trim().toLowerCase();
       const digits = q.replace(/\D/g, '');
       list = list.filter(acc => {
-        const nameMatch = acc.accountName.toLowerCase().includes(q);
-        const bankMatch = acc.bankName.toLowerCase().includes(q);
-        const accMatch = digits.length > 0 && acc.accountNumber.includes(digits);
-        const phoneMatch = acc.phone && digits.length > 3 && acc.phone.includes(digits);
+        const nameMatch = String(acc?.accountName || '').toLowerCase().includes(q);
+        const bankMatch = String(acc?.bankName || '').toLowerCase().includes(q);
+        const accMatch = digits.length > 0 && String(acc?.accountNumber || '').includes(digits);
+        const phoneMatch = acc?.phone && digits.length > 3 && String(acc.phone).includes(digits);
         return nameMatch || bankMatch || accMatch || phoneMatch;
       });
     }
@@ -90,7 +90,9 @@ export const RegisteredAccountsModal: React.FC<RegisteredAccountsModalProps> = (
 
   const handleCopy = (e: React.MouseEvent, accNum: string) => {
     e.stopPropagation();
-    navigator.clipboard.writeText(accNum);
+    try {
+      navigator.clipboard?.writeText(accNum);
+    } catch {}
     setCopiedAccount(accNum);
     setTimeout(() => setCopiedAccount(null), 2000);
   };
@@ -125,7 +127,14 @@ export const RegisteredAccountsModal: React.FC<RegisteredAccountsModalProps> = (
       balance: 1000.00
     };
 
-    LocalDb.registerNewAccount(newEntry);
+    try {
+      LocalDb.registerNewAccount(newEntry);
+    } catch (err) {
+      console.error('[RegisteredAccountsModal] Failed registering account:', err);
+      setRegError('Unable to save account. Please try again.');
+      return;
+    }
+
     setRefreshTrigger(prev => prev + 1);
 
     // Reset registration form
@@ -376,15 +385,19 @@ export const RegisteredAccountsModal: React.FC<RegisteredAccountsModalProps> = (
           <div className="flex-1 overflow-y-auto p-4 space-y-2.5 bg-gray-50/60 divide-y divide-gray-100">
             {filteredAccounts.length > 0 ? (
               filteredAccounts.map((account, index) => {
-                const isSelected = currentSelectedAccount === account.accountNumber;
-                const initials = account.accountName
-                  .split(' ')
+                const safeAccName = String(account?.accountName || account?.accountNumber || 'Customer');
+                const safeBankName = String(account?.bankName || 'Commercial Bank of Ethiopia');
+                const safeAccNum = String(account?.accountNumber || '');
+                const isSelected = currentSelectedAccount === safeAccNum;
+                const initials = safeAccName
+                  .split(/\s+/)
+                  .filter(Boolean)
                   .map(n => n[0])
                   .slice(0, 2)
                   .join('')
                   .toUpperCase() || 'CB';
                 
-                const isCbe = account.bankName.toLowerCase().includes('commercial bank') || account.bankName.toLowerCase().includes('cbe');
+                const isCbe = safeBankName.toLowerCase().includes('commercial bank') || safeBankName.toLowerCase().includes('cbe');
 
                 return (
                   <div

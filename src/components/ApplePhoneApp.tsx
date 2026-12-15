@@ -251,12 +251,17 @@ export const ApplePhoneApp: React.FC<ApplePhoneAppProps> = ({
     }
   }, [isUssdReplying, ussdStep]);
 
-  // Live sync active caller account & logs on CBE / cross-app updates
+  // Live sync active caller account & logs on CBE / cross-app updates (debounced)
   useEffect(() => {
-    const syncPhoneState = () => {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const refreshNow = () => {
       setCallerAccounts(PhoneCallService.getCallerAccounts());
       setActiveCallerAccount(PhoneCallService.getActiveCallerAccount());
       setCallLogs(PhoneCallService.getCallLogs());
+    };
+    const syncPhoneState = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(refreshNow, 60);
     };
     window.addEventListener('caller_accounts_updated', syncPhoneState);
     window.addEventListener('caller_account_changed', syncPhoneState);
@@ -267,6 +272,7 @@ export const ApplePhoneApp: React.FC<ApplePhoneAppProps> = ({
     window.addEventListener('cbe_crossapp_synced', syncPhoneState);
     window.addEventListener('tana_data_updated', syncPhoneState);
     return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
       window.removeEventListener('caller_accounts_updated', syncPhoneState);
       window.removeEventListener('caller_account_changed', syncPhoneState);
       window.removeEventListener('cbe_account_switched', syncPhoneState);

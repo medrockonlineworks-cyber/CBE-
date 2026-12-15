@@ -276,13 +276,18 @@ function AndroidPhoneCallApp({ currentUser, onBack }: PhoneCallAppProps) {
     }
   }, [ussdStep]);
 
-  // Caller accounts listener & live sync
+  // Caller accounts listener & live sync (debounced to avoid synchronous storms)
   useEffect(() => {
-    const handleAccountsUpdate = () => {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const refreshAccountsNow = () => {
       setCallerAccounts(PhoneCallService.getCallerAccounts());
       setActiveCallerAccount(PhoneCallService.getActiveCallerAccount());
       setCallLogs(PhoneCallService.getCallLogs());
       setContacts(PhoneCallService.getContacts());
+    };
+    const handleAccountsUpdate = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(refreshAccountsNow, 60);
     };
     const handleExternalAccountSwitch = (e: Event) => {
       const detail = (e as CustomEvent<{ user?: { accountNumber?: string } }>).detail;
@@ -303,6 +308,7 @@ function AndroidPhoneCallApp({ currentUser, onBack }: PhoneCallAppProps) {
     window.addEventListener('cbe_transaction_completed', handleAccountsUpdate);
     window.addEventListener('storage', handleAccountsUpdate);
     return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
       window.removeEventListener('caller_accounts_updated', handleAccountsUpdate);
       window.removeEventListener('caller_account_changed', handleAccountsUpdate);
       window.removeEventListener('phone_call_updated', handleAccountsUpdate);

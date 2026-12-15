@@ -1008,18 +1008,86 @@ const INITIAL_AUDIT_LOGS: AuditLog[] = [
   }
 ];
 
-// LocalStorage load/save helpers
-const loadData = <T>(key: string, defaultValue: T): T => {
-  const data = localStorage.getItem(key);
-  if (!data) {
-    localStorage.setItem(key, JSON.stringify(defaultValue));
-    return defaultValue;
+// LocalStorage load/save helpers with QuotaExceededError protection & corrupt-JSON safety
+const pruneExpendableStorageForQuota = (protectedKey?: string): void => {
+  if (typeof localStorage === 'undefined') return;
+  const expendableKeys = [
+    'tana_caller_transactions_v5',
+    'tana_audit_logs',
+    'tana_notifications',
+    'google_messages_custom_threads',
+    'tana_caller_accounts_v4',
+    'tc_sim_accounts_v2',
+    'bank_sms_accounts_v6',
+  ];
+  for (const k of expendableKeys) {
+    if (k === protectedKey) continue;
+    try {
+      if (k === 'tana_audit_logs' || k === 'tana_notifications') {
+        const raw = localStorage.getItem(k);
+        if (raw && raw.length > 8192) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length > 40) {
+            localStorage.setItem(k, JSON.stringify(parsed.slice(-40)));
+          } else {
+            localStorage.removeItem(k);
+          }
+        }
+      } else {
+        localStorage.removeItem(k);
+      }
+    } catch {
+      try {
+        localStorage.removeItem(k);
+      } catch {}
+    }
   }
-  return JSON.parse(data);
 };
 
-const saveData = <T>(key: string, value: T): void => {
-  localStorage.setItem(key, JSON.stringify(value));
+const loadData = <T>(key: string, defaultValue: T): T => {
+  try {
+    if (typeof localStorage === 'undefined') return defaultValue;
+    const data = localStorage.getItem(key);
+    if (!data) {
+      try {
+        localStorage.setItem(key, JSON.stringify(defaultValue));
+      } catch {
+        pruneExpendableStorageForQuota(key);
+        try {
+          localStorage.setItem(key, JSON.stringify(defaultValue));
+        } catch {}
+      }
+      return defaultValue;
+    }
+    const parsed = JSON.parse(data);
+    return (parsed === null || parsed === undefined) ? defaultValue : parsed;
+  } catch {
+    return defaultValue;
+  }
+};
+
+const saveData = <T>(key: string, value: T): boolean => {
+  if (typeof localStorage === 'undefined') return false;
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(value);
+  } catch {
+    return false;
+  }
+  try {
+    localStorage.setItem(key, serialized);
+    return true;
+  } catch {
+    // Likely QuotaExceededError in Android WebView: prune regenerable caches and retry once
+    pruneExpendableStorageForQuota(key);
+    try {
+      localStorage.setItem(key, serialized);
+      return true;
+    } catch (retryErr) {
+      console.warn(`[LocalDb] Unable to persist "${key}" due to storage limit:`, retryErr);
+      return false;
+    }
+  }
 };
 
 // Official CBE Golden Emblem SVG (kept for vector reference if needed)
@@ -1480,30 +1548,106 @@ export const REGISTERED_ACCOUNTS_SEED: UserProfile[] = [
 ];
 
 let _cachedUsers: UserProfile[] | null = null;
+let _cachedAccounts: BankAccount[] | null = null;
+let _batchDepth = 0;
+const _pendingBatchEvents = new Map<string, CustomEventInit | undefined>();
 
 if (typeof window !== 'undefined') {
-  const clearCachedUsers = () => {
+  const clearCachedUsersAndAccounts = () => {
     _cachedUsers = null;
+    _cachedAccounts = null;
   };
-  window.addEventListener('cbe_crossapp_synced', clearCachedUsers);
-  window.addEventListener('tana_data_updated', clearCachedUsers);
-  window.addEventListener('storage', clearCachedUsers);
+  window.addEventListener('cbe_crossapp_synced', clearCachedUsersAndAccounts);
+  window.addEventListener('tana_data_updated', clearCachedUsersAndAccounts);
+  window.addEventListener('cbe_accounts_updated', clearCachedUsersAndAccounts);
+  window.addEventListener('storage', clearCachedUsersAndAccounts);
 }
+
+const emitOrQueueEvent = (name: string, init?: CustomEventInit): void => {
+  if (typeof window === 'undefined') return;
+  if (_batchDepth > 0) {
+    _pendingBatchEvents.set(name, init);
+    return;
+  }
+  window.dispatchEvent(new CustomEvent(name, init));
+};
+
+const flushQueuedEvents = (): void => {
+  if (typeof window === 'undefined' || _pendingBatchEvents.size === 0) return;
+  const events = Array.from(_pendingBatchEvents.entries());
+  _pendingBatchEvents.clear();
+  for (const [name, init] of events) {
+    window.dispatchEvent(new CustomEvent(name, init));
+  }
+};
 
 export class LocalDb {
   static invalidateCache(): void {
     _cachedUsers = null;
+    _cachedAccounts = null;
+  }
+
+  static withBatchedUpdates<T>(fn: () => T): T {
+    _batchDepth++;
+    try {
+      return fn();
+    } finally {
+      _batchDepth = Math.max(0, _batchDepth - 1);
+      if (_batchDepth === 0) {
+        flushQueuedEvents();
+      }
+    }
   }
 
   static getUsers(): UserProfile[] {
     if (_cachedUsers && _cachedUsers.length > 0) {
       return _cachedUsers;
     }
-    let users = loadData<UserProfile[]>('tana_users', INITIAL_USERS);
-    let modified = false;
+    const rawUsers = loadData<UserProfile[]>('tana_users', INITIAL_USERS);
+    const users: UserProfile[] = Array.isArray(rawUsers)
+      ? rawUsers.filter((u): u is UserProfile => Boolean(u && typeof u === 'object'))
+      : [...INITIAL_USERS];
+    let modified = !Array.isArray(rawUsers);
+
+    const byId = new Map<string, number>();
+    const byAcc = new Map<string, number>();
+    const byLowerName = new Map<string, number>();
+    const byLowerEmail = new Map<string, number>();
+
+    const indexUser = (u: UserProfile, idx: number) => {
+      if (u.id && !byId.has(u.id)) byId.set(u.id, idx);
+      const cleanAcc = String(u.accountNumber || '').replace(/\D/g, '');
+      if (cleanAcc && !byAcc.has(cleanAcc)) byAcc.set(cleanAcc, idx);
+      if (typeof u.name === 'string' && u.name.trim()) {
+        const ln = u.name.trim().toLowerCase();
+        if (!byLowerName.has(ln)) byLowerName.set(ln, idx);
+      }
+      if (typeof u.email === 'string' && u.email.trim()) {
+        const le = u.email.trim().toLowerCase();
+        if (!byLowerEmail.has(le)) byLowerEmail.set(le, idx);
+      }
+    };
+
+    for (let i = 0; i < users.length; i++) {
+      const u = users[i];
+      if (typeof u.name !== 'string') {
+        u.name = 'CBE Account Holder';
+        modified = true;
+      }
+      if (typeof u.email !== 'string') {
+        u.email = '';
+        modified = true;
+      }
+      if (typeof u.accountNumber !== 'string') {
+        u.accountNumber = String(u.accountNumber || '');
+        modified = true;
+      }
+      indexUser(u, i);
+    }
 
     // Ensure Leykun Jemaneh Ylma has primary account 1000419524747 and restore original balance
-    const u1 = users.find(u => u.id === 'user_1');
+    const u1Idx = byId.get('user_1');
+    const u1 = u1Idx !== undefined ? users[u1Idx] : undefined;
     if (u1) {
       if (u1.accountNumber !== '1000419524747' || u1.name !== 'Leykun Jemaneh Ylma') {
         u1.accountNumber = '1000419524747';
@@ -1517,23 +1661,23 @@ export class LocalDb {
         modified = true;
       }
     }
-    
+
     // Ensure leykunjemaneh3@gmail.com is guaranteed admin access with original balance
-    const adminIndex = users.findIndex(u => u.email.toLowerCase() === 'leykunjemaneh3@gmail.com');
-    if (adminIndex !== -1) {
-      if (users[adminIndex].role !== 'admin' || users[adminIndex].accountNumber !== '1000419524747') {
-        users[adminIndex].role = 'admin';
-        users[adminIndex].status = 'active';
-        users[adminIndex].accountNumber = '1000419524747';
+    const adminIndex = byLowerEmail.get('leykunjemaneh3@gmail.com');
+    if (adminIndex !== undefined) {
+      const adminRec = users[adminIndex];
+      if (adminRec.role !== 'admin' || adminRec.accountNumber !== '1000419524747') {
+        adminRec.role = 'admin';
+        adminRec.status = 'active';
+        adminRec.accountNumber = '1000419524747';
         modified = true;
       }
-      if (users[adminIndex].balance === undefined || users[adminIndex].balance === null || isNaN(users[adminIndex].balance) || users[adminIndex].balance >= 1000000000) {
-        users[adminIndex].balance = 18450.50;
-        users[adminIndex].availableBalance = 18450.50;
+      if (adminRec.balance === undefined || adminRec.balance === null || isNaN(adminRec.balance) || adminRec.balance >= 1000000000) {
+        adminRec.balance = 18450.50;
+        adminRec.availableBalance = 18450.50;
         modified = true;
       }
     } else {
-      // Add Leykun Jemaneh as admin if not present
       const adminUser: UserProfile = {
         id: 'user_admin',
         name: 'Leykun Jemaneh Ylma (Admin)',
@@ -1548,73 +1692,94 @@ export class LocalDb {
         availableBalance: 18450.50,
         biometricEnabled: true
       };
+      const newIdx = users.length;
       users.push(adminUser);
+      indexUser(adminUser, newIdx);
       modified = true;
     }
 
-    // Ensure all requested accounts exist in users list
+    // Ensure primary requested accounts exist in users list (O(1) lookups)
     for (const seed of REGISTERED_ACCOUNTS_SEED) {
-      const idx = users.findIndex(u => 
-        u.accountNumber === seed.accountNumber || 
-        u.id === seed.id || 
-        u.name.toLowerCase() === seed.name.toLowerCase()
-      );
-      if (idx !== -1) {
-        let changed = false;
+      const cleanSeedAcc = String(seed.accountNumber || '').replace(/\D/g, '');
+      const idx =
+        byAcc.get(cleanSeedAcc) ??
+        byId.get(seed.id) ??
+        byLowerName.get(seed.name.toLowerCase());
+      if (idx !== undefined) {
         if (users[idx].balance === undefined || users[idx].balance === null || isNaN(users[idx].balance)) {
           users[idx].balance = seed.balance;
           users[idx].availableBalance = seed.availableBalance;
-          changed = true;
+          modified = true;
         }
         if (users[idx].accountNumber !== seed.accountNumber) {
           users[idx].accountNumber = seed.accountNumber;
-          changed = true;
+          modified = true;
         }
-        if (changed) modified = true;
       } else {
-        users.push({ ...seed });
+        const copy = { ...seed };
+        const newIdx = users.length;
+        users.push(copy);
+        indexUser(copy, newIdx);
         modified = true;
       }
     }
 
-    // Ensure all 124 additional registered accounts exist in users list
+    // Ensure all 124 additional registered accounts exist in users list (O(1) lookups)
     for (const seed of ADDITIONAL_USERS_SEED) {
-      const idx = users.findIndex(u => u.id === seed.id || (u.accountNumber === seed.accountNumber && u.name.toLowerCase() === seed.name.toLowerCase()));
-      if (idx !== -1) {
-        let changed = false;
+      const cleanSeedAcc = String(seed.accountNumber || '').replace(/\D/g, '');
+      const idxById = byId.get(seed.id);
+      const idxByAcc = byAcc.get(cleanSeedAcc);
+      const idx =
+        idxById !== undefined
+          ? idxById
+          : (idxByAcc !== undefined && (users[idxByAcc].name || '').toLowerCase() === seed.name.toLowerCase()
+            ? idxByAcc
+            : undefined);
+      if (idx !== undefined) {
         if (users[idx].balance === undefined || users[idx].balance === null || isNaN(users[idx].balance)) {
           users[idx].balance = seed.balance;
           users[idx].availableBalance = seed.availableBalance;
-          changed = true;
+          modified = true;
         }
         if (users[idx].accountNumber !== seed.accountNumber) {
           users[idx].accountNumber = seed.accountNumber;
-          changed = true;
+          modified = true;
         }
-        if (changed) modified = true;
-      } else {
-        users.push({ ...seed });
+      } else if (idxByAcc === undefined) {
+        const copy = { ...seed };
+        const newIdx = users.length;
+        users.push(copy);
+        indexUser(copy, newIdx);
         modified = true;
       }
     }
 
-    // Ensure all 377 bulk registered accounts exist in users list
+    // Ensure all 377 bulk registered accounts exist in users list (O(1) lookups)
     for (const seed of BULK_USERS_SEED) {
-      const idx = users.findIndex(u => u.id === seed.id || (u.accountNumber === seed.accountNumber && u.name.toLowerCase() === seed.name.toLowerCase()));
-      if (idx !== -1) {
-        let changed = false;
+      const cleanSeedAcc = String(seed.accountNumber || '').replace(/\D/g, '');
+      const idxById = byId.get(seed.id);
+      const idxByAcc = byAcc.get(cleanSeedAcc);
+      const idx =
+        idxById !== undefined
+          ? idxById
+          : (idxByAcc !== undefined && (users[idxByAcc].name || '').toLowerCase() === seed.name.toLowerCase()
+            ? idxByAcc
+            : undefined);
+      if (idx !== undefined) {
         if (users[idx].balance === undefined || users[idx].balance === null || isNaN(users[idx].balance)) {
           users[idx].balance = seed.balance;
           users[idx].availableBalance = seed.availableBalance;
-          changed = true;
+          modified = true;
         }
         if (users[idx].accountNumber !== seed.accountNumber) {
           users[idx].accountNumber = seed.accountNumber;
-          changed = true;
+          modified = true;
         }
-        if (changed) modified = true;
-      } else {
-        users.push({ ...seed });
+      } else if (idxByAcc === undefined) {
+        const copy = { ...seed };
+        const newIdx = users.length;
+        users.push(copy);
+        indexUser(copy, newIdx);
         modified = true;
       }
     }
@@ -1622,24 +1787,28 @@ export class LocalDb {
     // Ensure any custom registered directory accounts exist as user profiles
     try {
       const customAccounts = loadData<RegisteredAccountInfo[]>('tana_custom_directory_accounts', []);
-      for (const cust of customAccounts) {
-        const cleanNum = (cust.accountNumber || '').replace(/\D/g, '');
-        if (cleanNum) {
-          const exists = users.some(u => (u.accountNumber || '').replace(/\D/g, '') === cleanNum);
-          if (!exists) {
-            users.push({
+      if (Array.isArray(customAccounts)) {
+        for (const cust of customAccounts) {
+          if (!cust) continue;
+          const cleanNum = String(cust.accountNumber || '').replace(/\D/g, '');
+          if (cleanNum && !byAcc.has(cleanNum)) {
+            const safeName = String(cust.accountName || `Account ${cleanNum.slice(-4)}`).trim();
+            const newUser: UserProfile = {
               id: cust.userId || 'user_' + cleanNum,
-              name: cust.accountName,
+              name: safeName,
               accountNumber: cleanNum,
               phone: cust.phone || '+251911000000',
-              email: `${cust.accountName.toLowerCase().replace(/\s+/g, '')}@cbe.et`,
+              email: `${safeName.toLowerCase().replace(/[^a-z0-9]+/g, '') || 'user'}@cbe.et`,
               balance: cust.balance ?? 25000,
               availableBalance: cust.balance ?? 25000,
               currency: 'ETB',
               role: 'user',
               status: 'active',
               createdAt: new Date().toISOString()
-            });
+            };
+            const newIdx = users.length;
+            users.push(newUser);
+            indexUser(newUser, newIdx);
             modified = true;
           }
         }
@@ -1656,13 +1825,11 @@ export class LocalDb {
   static setUsers(users: UserProfile[]): void {
     _cachedUsers = users;
     saveData('tana_users', users);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('cbe_accounts_updated'));
-      window.dispatchEvent(new CustomEvent('tana_data_updated'));
-      window.dispatchEvent(new CustomEvent('sms-accounts-updated'));
-      window.dispatchEvent(new CustomEvent('tc_alerts_updated'));
-      window.dispatchEvent(new CustomEvent('phone_call_updated'));
-    }
+    emitOrQueueEvent('cbe_accounts_updated');
+    emitOrQueueEvent('tana_data_updated');
+    emitOrQueueEvent('sms-accounts-updated');
+    emitOrQueueEvent('tc_alerts_updated');
+    emitOrQueueEvent('phone_call_updated');
   }
 
   static getTransactions(): Transaction[] {
@@ -1671,10 +1838,13 @@ export class LocalDb {
     if (!localStorage.getItem(v2Key)) {
       txs = INITIAL_TRANSACTIONS;
       saveData('tana_transactions', txs);
-      localStorage.setItem(v2Key, 'true');
+      try {
+        localStorage.setItem(v2Key, 'true');
+      } catch {}
     } else {
       txs = loadData<Transaction[]>('tana_transactions', INITIAL_TRANSACTIONS);
     }
+    if (!Array.isArray(txs)) txs = INITIAL_TRANSACTIONS;
     return txs.map(t => {
         const standardId = formatTo12CharTxId(t.id || t.reference);
         return {
@@ -1695,18 +1865,17 @@ export class LocalDb {
 
   static setTransactions(txs: Transaction[]): void {
     saveData('tana_transactions', txs);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('tana_data_updated'));
-    }
+    emitOrQueueEvent('tana_data_updated');
   }
 
   static getBeneficiaries(userId: string): Beneficiary[] {
     const list = loadData<Beneficiary[]>('tana_beneficiaries', INITIAL_BENEFICIARIES);
-    return list.filter(b => b.userId === userId);
+    return Array.isArray(list) ? list.filter(b => b.userId === userId) : [];
   }
 
   static addBeneficiary(ben: Omit<Beneficiary, 'id'>): Beneficiary {
-    const list = loadData<Beneficiary[]>('tana_beneficiaries', INITIAL_BENEFICIARIES);
+    const rawList = loadData<Beneficiary[]>('tana_beneficiaries', INITIAL_BENEFICIARIES);
+    const list = Array.isArray(rawList) ? rawList : [];
     const newBen = { ...ben, id: 'ben_' + generateId() };
     list.push(newBen);
     saveData('tana_beneficiaries', list);
@@ -1714,12 +1883,14 @@ export class LocalDb {
   }
 
   static getNotifications(userId: string): SystemNotification[] {
-    const list = loadData<SystemNotification[]>('tana_notifications', INITIAL_NOTIFICATIONS);
-    return list.filter(n => n.userId === userId).sort((a,b) => b.createdAt.localeCompare(a.createdAt));
+    const rawList = loadData<SystemNotification[]>('tana_notifications', INITIAL_NOTIFICATIONS);
+    const list = Array.isArray(rawList) ? rawList : [];
+    return list.filter(n => n.userId === userId).sort((a,b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   }
 
   static addNotification(userId: string, title: string, body: string, type: 'info' | 'success' | 'warning' | 'alert' = 'info'): void {
-    const list = loadData<SystemNotification[]>('tana_notifications', INITIAL_NOTIFICATIONS);
+    const rawList = loadData<SystemNotification[]>('tana_notifications', INITIAL_NOTIFICATIONS);
+    const list = Array.isArray(rawList) ? rawList : [];
     const newNot = {
       id: 'not_' + generateId(),
       userId,
@@ -1730,23 +1901,37 @@ export class LocalDb {
       createdAt: new Date().toISOString()
     };
     list.push(newNot);
-    saveData('tana_notifications', list);
+    const capped = list.length > 120 ? list.slice(-120) : list;
+    saveData('tana_notifications', capped);
   }
 
   static markNotificationsAsRead(userId: string): void {
-    const list = loadData<SystemNotification[]>('tana_notifications', INITIAL_NOTIFICATIONS);
+    const rawList = loadData<SystemNotification[]>('tana_notifications', INITIAL_NOTIFICATIONS);
+    const list = Array.isArray(rawList) ? rawList : [];
     const updated = list.map(n => n.userId === userId ? { ...n, isRead: true } : n);
     saveData('tana_notifications', updated);
   }
 
   static getAllAccounts(): BankAccount[] {
-    const accounts = loadData<BankAccount[]>('tana_accounts', INITIAL_ACCOUNTS);
-    let modified = false;
+    if (_cachedAccounts && _cachedAccounts.length > 0) {
+      return _cachedAccounts;
+    }
+    const rawAccounts = loadData<BankAccount[]>('tana_accounts', INITIAL_ACCOUNTS);
+    const accounts: BankAccount[] = Array.isArray(rawAccounts)
+      ? rawAccounts.filter((a): a is BankAccount => Boolean(a && typeof a === 'object'))
+      : [...INITIAL_ACCOUNTS];
+    let modified = !Array.isArray(rawAccounts);
+
+    const byAcc = new Map<string, BankAccount>();
+    for (const a of accounts) {
+      const clean = String(a.accountNumber || '').replace(/\D/g, '');
+      if (clean && !byAcc.has(clean)) byAcc.set(clean, a);
+    }
 
     // Ensure account 1000419524747 exists, is primary, and has sufficient funds
-    const acc4747 = accounts.find(a => a.accountNumber === '1000419524747');
+    const acc4747 = byAcc.get('1000419524747');
     if (!acc4747) {
-      accounts.unshift({
+      const created4747: BankAccount = {
         id: 'acc_leykun_4747',
         userId: 'user_1',
         accountName: 'Leykun CBE Account',
@@ -1758,7 +1943,9 @@ export class LocalDb {
         currency: 'ETB',
         isPrimary: true,
         createdAt: '2026-01-01T08:00:00Z'
-      });
+      };
+      accounts.unshift(created4747);
+      byAcc.set('1000419524747', created4747);
       modified = true;
     } else {
       if (acc4747.balance === undefined || acc4747.balance === null || isNaN(acc4747.balance) || acc4747.balance >= 1000000000) {
@@ -1772,11 +1959,12 @@ export class LocalDb {
       }
     }
 
-    // Ensure all requested accounts exist in BankAccount registry
+    // Ensure all requested accounts exist in BankAccount registry (O(1) lookups)
     for (const seed of REGISTERED_ACCOUNTS_SEED) {
-      const existingAcc = accounts.find(a => a.accountNumber === seed.accountNumber);
+      const clean = String(seed.accountNumber || '').replace(/\D/g, '');
+      const existingAcc = byAcc.get(clean);
       if (!existingAcc) {
-        accounts.push({
+        const entry: BankAccount = {
           id: 'acc_' + seed.id,
           userId: seed.id,
           accountName: seed.name + (seed.id === 'user_global_market' ? ' Enterprise Account' : ' Savings Account'),
@@ -1788,62 +1976,64 @@ export class LocalDb {
           currency: 'ETB',
           isPrimary: seed.accountNumber === '1000419524747',
           createdAt: seed.createdAt
-        });
+        };
+        accounts.push(entry);
+        if (clean) byAcc.set(clean, entry);
         modified = true;
-      } else {
-        if (existingAcc.balance === undefined || existingAcc.balance === null || isNaN(existingAcc.balance)) {
-          existingAcc.balance = seed.balance;
-          existingAcc.availableBalance = seed.availableBalance ?? seed.balance;
-          modified = true;
-        }
+      } else if (existingAcc.balance === undefined || existingAcc.balance === null || isNaN(existingAcc.balance)) {
+        existingAcc.balance = seed.balance;
+        existingAcc.availableBalance = seed.availableBalance ?? seed.balance;
+        modified = true;
       }
     }
 
     // Ensure all unique additional accounts exist in BankAccount registry
     for (const seed of ADDITIONAL_BANK_ACCOUNTS) {
-      const existingAcc = accounts.find(a => a.accountNumber === seed.accountNumber);
+      const clean = String(seed.accountNumber || '').replace(/\D/g, '');
+      const existingAcc = byAcc.get(clean);
       if (!existingAcc) {
-        accounts.push({ ...seed });
+        const entry = { ...seed };
+        accounts.push(entry);
+        if (clean) byAcc.set(clean, entry);
         modified = true;
-      } else {
-        if (existingAcc.balance === undefined || existingAcc.balance === null || isNaN(existingAcc.balance)) {
-          existingAcc.balance = seed.balance;
-          existingAcc.availableBalance = seed.availableBalance;
-          modified = true;
-        }
+      } else if (existingAcc.balance === undefined || existingAcc.balance === null || isNaN(existingAcc.balance)) {
+        existingAcc.balance = seed.balance;
+        existingAcc.availableBalance = seed.availableBalance;
+        modified = true;
       }
     }
 
     // Ensure all unique bulk registered accounts exist in BankAccount registry
     for (const seed of BULK_BANK_ACCOUNTS) {
-      const existingAcc = accounts.find(a => a.accountNumber === seed.accountNumber);
+      const clean = String(seed.accountNumber || '').replace(/\D/g, '');
+      const existingAcc = byAcc.get(clean);
       if (!existingAcc) {
-        accounts.push({ ...seed });
+        const entry = { ...seed };
+        accounts.push(entry);
+        if (clean) byAcc.set(clean, entry);
         modified = true;
-      } else {
-        if (existingAcc.balance === undefined || existingAcc.balance === null || isNaN(existingAcc.balance)) {
-          existingAcc.balance = seed.balance;
-          existingAcc.availableBalance = seed.availableBalance;
-          modified = true;
-        }
+      } else if (existingAcc.balance === undefined || existingAcc.balance === null || isNaN(existingAcc.balance)) {
+        existingAcc.balance = seed.balance;
+        existingAcc.availableBalance = seed.availableBalance;
+        modified = true;
       }
     }
 
     if (modified) {
       saveData('tana_accounts', accounts);
     }
+    _cachedAccounts = accounts;
     return accounts;
   }
 
   static setAccounts(accounts: BankAccount[]): void {
+    _cachedAccounts = accounts;
     saveData('tana_accounts', accounts);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('cbe_accounts_updated', { detail: { accounts } }));
-      window.dispatchEvent(new CustomEvent('tana_data_updated'));
-      window.dispatchEvent(new CustomEvent('sms-accounts-updated'));
-      window.dispatchEvent(new CustomEvent('tc_alerts_updated'));
-      window.dispatchEvent(new CustomEvent('phone_call_updated'));
-    }
+    emitOrQueueEvent('cbe_accounts_updated', { detail: { accounts } });
+    emitOrQueueEvent('tana_data_updated');
+    emitOrQueueEvent('sms-accounts-updated');
+    emitOrQueueEvent('tc_alerts_updated');
+    emitOrQueueEvent('phone_call_updated');
   }
 
   static getUserAccounts(userId: string): BankAccount[] {
@@ -2210,61 +2400,95 @@ export class LocalDb {
   }
 
   static registerNewAccount(account: RegisteredAccountInfo): void {
-    const cleanNum = (account.accountNumber || '').replace(/\D/g, '') || account.accountNumber;
-    const normalizedAcc: RegisteredAccountInfo = {
-      ...account,
-      accountNumber: cleanNum,
-    };
-    const list = loadData<RegisteredAccountInfo[]>('tana_custom_directory_accounts', []);
-    const existingIndex = list.findIndex(a => (a.accountNumber || '').replace(/\D/g, '') === cleanNum);
-    if (existingIndex >= 0) {
-      list[existingIndex] = { ...list[existingIndex], ...normalizedAcc };
-    } else {
-      list.unshift(normalizedAcc);
-    }
-    saveData('tana_custom_directory_accounts', list);
+    this.withBatchedUpdates(() => {
+      const cleanNum = String(account.accountNumber || '').replace(/\D/g, '') || String(account.accountNumber || '');
+      const safeName = String(account.accountName || `Account ${cleanNum.slice(-4)}`).trim();
+      const safeBalance = typeof account.balance === 'number' && !Number.isNaN(account.balance) ? account.balance : 25000;
+      const normalizedAcc: RegisteredAccountInfo = {
+        ...account,
+        accountNumber: cleanNum,
+        accountName: safeName,
+        balance: safeBalance,
+      };
 
-    // Ensure the newly registered account is also registered immediately in tana_users + SMS + Truecaller + Phone
-    _cachedUsers = null;
-    try {
-      const users = this.getUsers();
-      const hasUser = users.some(u => (u.accountNumber || '').replace(/\D/g, '') === cleanNum);
-      if (!hasUser && cleanNum) {
-        users.push({
-          id: normalizedAcc.userId || 'user_' + cleanNum,
-          name: normalizedAcc.accountName,
-          accountNumber: cleanNum,
-          phone: normalizedAcc.phone || '+251911000000',
-          email: `${(normalizedAcc.accountName || 'user').toLowerCase().replace(/[^a-z0-9]+/g, '')}@cbe.et`,
-          balance: normalizedAcc.balance ?? 25000,
-          availableBalance: normalizedAcc.balance ?? 25000,
-          currency: 'ETB',
-          role: 'user',
-          status: 'active',
-          createdAt: new Date().toISOString(),
-        });
-        _cachedUsers = users;
-        saveData('tana_users', users);
+      const rawList = loadData<RegisteredAccountInfo[]>('tana_custom_directory_accounts', []);
+      const list = Array.isArray(rawList) ? rawList : [];
+      const existingIndex = list.findIndex(a => String(a?.accountNumber || '').replace(/\D/g, '') === cleanNum);
+      if (existingIndex >= 0) {
+        list[existingIndex] = { ...list[existingIndex], ...normalizedAcc };
+      } else {
+        list.unshift(normalizedAcc);
       }
-      SmsService.ensureAccount(cleanNum, normalizedAcc.accountName, normalizedAcc.balance ?? 25000);
-      TruecallerService.getAccounts();
-    } catch {}
+      saveData('tana_custom_directory_accounts', list);
 
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('cbe_accounts_updated'));
-      window.dispatchEvent(new CustomEvent('tana_data_updated'));
-      window.dispatchEvent(new CustomEvent('sms-accounts-updated'));
-      window.dispatchEvent(new CustomEvent('tc_alerts_updated'));
-      window.dispatchEvent(new CustomEvent('phone_call_updated'));
-    }
+      try {
+        const users = this.getUsers();
+        const existingUserIdx = users.findIndex(
+          u => (cleanNum && String(u.accountNumber || '').replace(/\D/g, '') === cleanNum) || (normalizedAcc.userId && u.id === normalizedAcc.userId)
+        );
+        if (existingUserIdx === -1 && cleanNum) {
+          users.push({
+            id: normalizedAcc.userId || 'user_' + cleanNum,
+            name: safeName,
+            accountNumber: cleanNum,
+            phone: normalizedAcc.phone || '+251911000000',
+            email: `${safeName.toLowerCase().replace(/[^a-z0-9]+/g, '') || 'user'}@cbe.et`,
+            balance: safeBalance,
+            availableBalance: safeBalance,
+            currency: 'ETB',
+            role: 'user',
+            status: 'active',
+            createdAt: new Date().toISOString(),
+          });
+          this.setUsers(users);
+        } else if (existingUserIdx !== -1) {
+          users[existingUserIdx].name = safeName;
+          users[existingUserIdx].accountNumber = cleanNum;
+          users[existingUserIdx].balance = safeBalance;
+          users[existingUserIdx].availableBalance = safeBalance;
+          this.setUsers(users);
+        }
+
+        const allAccs = this.getAllAccounts();
+        const accIdx = allAccs.findIndex(a => String(a.accountNumber || '').replace(/\D/g, '') === cleanNum);
+        if (accIdx === -1 && cleanNum) {
+          allAccs.push({
+            id: 'acc_' + (normalizedAcc.userId || cleanNum),
+            userId: normalizedAcc.userId || 'user_' + cleanNum,
+            accountName: `${safeName} Savings Account`,
+            accountNumber: cleanNum,
+            accountType: 'savings',
+            balance: safeBalance,
+            availableBalance: safeBalance,
+            status: 'active',
+            currency: 'ETB',
+            isPrimary: true,
+            createdAt: new Date().toISOString(),
+          });
+          this.setAccounts(allAccs);
+        }
+
+        SmsService.ensureAccount(cleanNum, safeName, safeBalance);
+      } catch (err) {
+        console.warn('[LocalDb] Non-blocking sub-app account register warning:', err);
+      }
+
+      emitOrQueueEvent('cbe_accounts_updated');
+      emitOrQueueEvent('tana_data_updated');
+      emitOrQueueEvent('sms-accounts-updated');
+      emitOrQueueEvent('tc_alerts_updated');
+      emitOrQueueEvent('phone_call_updated');
+    });
   }
 
   static getAuditLogs(): AuditLog[] {
-    return loadData('tana_audit_logs', INITIAL_AUDIT_LOGS).sort((a,b) => b.createdAt.localeCompare(a.createdAt));
+    const raw = loadData<AuditLog[]>('tana_audit_logs', INITIAL_AUDIT_LOGS);
+    return (Array.isArray(raw) ? raw : INITIAL_AUDIT_LOGS).sort((a,b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   }
 
   static addAuditLog(userId: string, email: string, action: string, details: string): void {
-    const list = loadData<AuditLog[]>('tana_audit_logs', INITIAL_AUDIT_LOGS);
+    const raw = loadData<AuditLog[]>('tana_audit_logs', INITIAL_AUDIT_LOGS);
+    const list = Array.isArray(raw) ? raw : [];
     const newLog: AuditLog = {
       id: 'log_' + generateId(),
       userId,
@@ -2274,7 +2498,8 @@ export class LocalDb {
       createdAt: new Date().toISOString()
     };
     list.push(newLog);
-    saveData('tana_audit_logs', list);
+    const capped = list.length > 150 ? list.slice(-150) : list;
+    saveData('tana_audit_logs', capped);
   }
 
   // Business operations
@@ -2587,77 +2812,112 @@ export class LocalDb {
       balance?: number;
     }
   ): UserProfile | null {
-    const users = this.getUsers();
-    const index = users.findIndex(u => u.id === userId);
-    if (index === -1) return null;
+    return this.withBatchedUpdates(() => {
+      const users = this.getUsers();
+      const index = users.findIndex(u => u.id === userId);
+      if (index === -1) return null;
 
-    const oldUser = { ...users[index] };
-    const updatedUser: UserProfile = {
-      ...users[index],
-      ...updates
-    };
+      const oldUser = { ...users[index] };
+      const updatedUser: UserProfile = {
+        ...users[index],
+        ...updates
+      };
 
-    if (updates.balance !== undefined) {
-      updatedUser.availableBalance = updates.balance;
-    }
-
-    users[index] = updatedUser;
-    this.setUsers(users);
-
-    // Synchronize primary BankAccount in all accounts list
-    const accounts = this.getAllAccounts();
-    const primaryAccIndex = accounts.findIndex(a => a.userId === userId && a.isPrimary) !== -1 
-      ? accounts.findIndex(a => a.userId === userId && a.isPrimary)
-      : accounts.findIndex(a => a.accountNumber === oldUser.accountNumber || a.userId === userId);
-    
-    if (primaryAccIndex !== -1) {
-      if (updates.name) accounts[primaryAccIndex].accountName = `${updates.name} Savings Account`;
-      if (updates.accountNumber) accounts[primaryAccIndex].accountNumber = updates.accountNumber;
       if (updates.balance !== undefined) {
-        accounts[primaryAccIndex].balance = updates.balance;
-        accounts[primaryAccIndex].availableBalance = updates.balance;
+        updatedUser.availableBalance = updates.balance;
       }
-      this.setAccounts(accounts);
-    }
 
-    // If name or account number changed, update historical transactions to reflect the updated identity
-    if (updates.name || updates.accountNumber) {
-      const txs = this.getTransactions();
-      let txsChanged = false;
-      for (const tx of txs) {
-        if (tx.senderId === userId) {
-          if (updates.name) tx.senderName = updates.name;
-          if (updates.accountNumber) tx.senderAccount = updates.accountNumber;
-          txsChanged = true;
+      users[index] = updatedUser;
+      this.setUsers(users);
+
+      // Synchronize primary BankAccount in all accounts list
+      const accounts = this.getAllAccounts();
+      const cleanOldAcc = String(oldUser.accountNumber || '').replace(/\D/g, '');
+      let primaryAccIndex = accounts.findIndex(a => a.userId === userId && a.isPrimary);
+      if (primaryAccIndex === -1) {
+        primaryAccIndex = accounts.findIndex(
+          a => (cleanOldAcc && String(a.accountNumber || '').replace(/\D/g, '') === cleanOldAcc) || a.userId === userId
+        );
+      }
+
+      if (primaryAccIndex !== -1) {
+        if (updates.name) accounts[primaryAccIndex].accountName = `${updates.name} Savings Account`;
+        if (updates.accountNumber) accounts[primaryAccIndex].accountNumber = updates.accountNumber;
+        if (updates.balance !== undefined) {
+          accounts[primaryAccIndex].balance = updates.balance;
+          accounts[primaryAccIndex].availableBalance = updates.balance;
         }
-        if (tx.recipientId === userId) {
-          if (updates.name) tx.recipientName = updates.name;
-          if (updates.accountNumber) tx.recipientAccount = updates.accountNumber;
-          txsChanged = true;
+        this.setAccounts(accounts);
+      }
+
+      // Synchronize custom registered directory entry if present
+      try {
+        const customList = loadData<RegisteredAccountInfo[]>('tana_custom_directory_accounts', []);
+        if (Array.isArray(customList) && customList.length > 0) {
+          const cleanNewAcc = String(updatedUser.accountNumber || '').replace(/\D/g, '');
+          const cIdx = customList.findIndex(
+            c =>
+              c.userId === userId ||
+              (cleanOldAcc && String(c.accountNumber || '').replace(/\D/g, '') === cleanOldAcc) ||
+              (cleanNewAcc && String(c.accountNumber || '').replace(/\D/g, '') === cleanNewAcc)
+          );
+          if (cIdx !== -1) {
+            customList[cIdx] = {
+              ...customList[cIdx],
+              accountName: updatedUser.name,
+              accountNumber: updatedUser.accountNumber,
+              phone: updatedUser.phone,
+              balance: updatedUser.balance,
+              userId: updatedUser.id,
+            };
+            saveData('tana_custom_directory_accounts', customList);
+          }
+        }
+      } catch {}
+
+      // If name or account number changed, update historical transactions to reflect the updated identity
+      if (updates.name || updates.accountNumber) {
+        const txs = this.getTransactions();
+        let txsChanged = false;
+        for (const tx of txs) {
+          if (tx.senderId === userId) {
+            if (updates.name) tx.senderName = updates.name;
+            if (updates.accountNumber) tx.senderAccount = updates.accountNumber;
+            txsChanged = true;
+          }
+          if (tx.recipientId === userId) {
+            if (updates.name) tx.recipientName = updates.name;
+            if (updates.accountNumber) tx.recipientAccount = updates.accountNumber;
+            txsChanged = true;
+          }
+        }
+        if (txsChanged) {
+          this.setTransactions(txs);
         }
       }
-      if (txsChanged) {
-        this.setTransactions(txs);
-      }
-    }
 
-    this.addAuditLog(
-      userId, 
-      updatedUser.email, 
-      'USER_PROFILE_UPDATE', 
-      `Profile updated: Name was "${oldUser.name}" -> "${updatedUser.name}", Account was "${oldUser.accountNumber}" -> "${updatedUser.accountNumber}".`
-    );
+      try {
+        this.addAuditLog(
+          userId, 
+          updatedUser.email || '', 
+          'USER_PROFILE_UPDATE', 
+          `Profile updated: Name was "${oldUser.name}" -> "${updatedUser.name}", Account was "${oldUser.accountNumber}" -> "${updatedUser.accountNumber}".`
+        );
 
-    this.addNotification(
-      userId, 
-      'Account Profile Updated', 
-      `Your profile details have been saved: ${updatedUser.name} (A/C: ${updatedUser.accountNumber}).`, 
-      'info'
-    );
+        this.addNotification(
+          userId, 
+          'Account Profile Updated', 
+          `Your profile details have been saved: ${updatedUser.name} (A/C: ${updatedUser.accountNumber}).`, 
+          'info'
+        );
+      } catch {}
 
-    window.dispatchEvent(new CustomEvent('cbe_user_updated', { detail: { user: updatedUser } }));
-    void PushNotificationService.notifySecurityEvent(updatedUser, 'account_update');
-    return updatedUser;
+      emitOrQueueEvent('cbe_user_updated', { detail: { user: updatedUser } });
+      try {
+        void PushNotificationService.notifySecurityEvent(updatedUser, 'account_update');
+      } catch {}
+      return updatedUser;
+    });
   }
 
   static getCustomBankLogo(): string | null {

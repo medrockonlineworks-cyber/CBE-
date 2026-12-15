@@ -623,17 +623,55 @@ const DEFAULT_ALERTS: TruecallerAlert[] = [
   },
 ];
 
+let _cachedTcAccounts: TruecallerBankAccount[] | null = null;
+let _cachedTcAccountsAt = 0;
+
+if (typeof window !== 'undefined') {
+  const invalidateTcAccountCache = () => {
+    _cachedTcAccounts = null;
+    _cachedTcAccountsAt = 0;
+  };
+  window.addEventListener('cbe_accounts_updated', invalidateTcAccountCache);
+  window.addEventListener('tana_data_updated', invalidateTcAccountCache);
+  window.addEventListener('cbe_crossapp_synced', invalidateTcAccountCache);
+  window.addEventListener('tc_alerts_updated', invalidateTcAccountCache);
+  window.addEventListener('truecaller_updated', invalidateTcAccountCache);
+  window.addEventListener('storage', invalidateTcAccountCache);
+}
+
 export const TruecallerService = {
+  invalidateCache(): void {
+    _cachedTcAccounts = null;
+    _cachedTcAccountsAt = 0;
+  },
+
   getAccounts(): TruecallerBankAccount[] {
+    const now = Date.now();
+    if (_cachedTcAccounts && now - _cachedTcAccountsAt < 1500) {
+      return _cachedTcAccounts;
+    }
+
     try {
       const stored = localStorage.getItem(STORAGE_TC_ACCOUNTS_KEY);
       if (stored) {
-        const parsed = JSON.parse(stored);
-        if (Array.isArray(parsed) && parsed.length > 0) {
+        const rawParsed = JSON.parse(stored);
+        if (Array.isArray(rawParsed) && rawParsed.length > 0) {
+          const parsed: TruecallerBankAccount[] = rawParsed.filter(
+            (a): a is TruecallerBankAccount => Boolean(a && typeof a === 'object')
+          );
+          const byCleanAcc = new Map<string, TruecallerBankAccount>();
+          for (const a of parsed) {
+            const clean = String(a.accountNumber || '').replace(/\D/g, '');
+            if (clean && !byCleanAcc.has(clean)) {
+              byCleanAcc.set(clean, a);
+            }
+          }
+
           let mod = false;
-          ALL_NEW_REGISTERED_ENTRIES.forEach(e => {
-            if (!parsed.some(a => a.accountNumber === e.accountNumber)) {
-              parsed.push({
+          for (const e of ALL_NEW_REGISTERED_ENTRIES) {
+            const clean = String(e.accountNumber || '').replace(/\D/g, '');
+            if (clean && !byCleanAcc.has(clean)) {
+              const entry: TruecallerBankAccount = {
                 id: 'tc-acc-' + e.id,
                 bankKey: 'cbe',
                 bankName: 'CBE',
@@ -645,18 +683,20 @@ export const TruecallerService = {
                 balance: e.balance,
                 backgroundApp: 'tiktok',
                 lastTransactionAt: new Date().toISOString()
-              });
+              };
+              parsed.push(entry);
+              byCleanAcc.set(clean, entry);
               mod = true;
             }
-          });
+          }
 
-          // Always register and synchronize ALL CBE accounts (tana_users, tana_accounts, tana_custom_directory_accounts)
+          // Always register and synchronize ALL CBE accounts (tana_users, tana_accounts, tana_custom_directory_accounts) in O(N)
           try {
             const canonicalCbe = getCanonicalCbeRegisteredAccounts();
             for (const cbeAcc of canonicalCbe) {
               const clean = cbeAcc.accountNumber;
               if (!clean) continue;
-              const target = parsed.find(a => (a.accountNumber || '').replace(/\D/g, '') === clean);
+              const target = byCleanAcc.get(clean);
               if (target) {
                 if (target.balance !== cbeAcc.balance) {
                   target.balance = cbeAcc.balance;
@@ -671,7 +711,7 @@ export const TruecallerService = {
                   mod = true;
                 }
               } else {
-                parsed.push({
+                const entry: TruecallerBankAccount = {
                   id: 'tc-acc-cbe-' + clean,
                   bankKey: 'cbe',
                   bankName: 'CBE',
@@ -683,12 +723,16 @@ export const TruecallerService = {
                   balance: cbeAcc.balance,
                   backgroundApp: 'tiktok',
                   lastTransactionAt: new Date().toISOString(),
-                });
+                };
+                parsed.push(entry);
+                byCleanAcc.set(clean, entry);
                 mod = true;
               }
             }
           } catch {}
 
+          _cachedTcAccounts = parsed;
+          _cachedTcAccountsAt = now;
           if (mod) this.saveAccounts(parsed);
           return parsed;
         }
@@ -696,13 +740,19 @@ export const TruecallerService = {
     } catch (e) {
       console.error('Failed to load Truecaller accounts', e);
     }
+
     const seeded = [...DEFAULT_ACCOUNTS];
+    const seededByCleanAcc = new Map<string, TruecallerBankAccount>();
+    for (const a of seeded) {
+      const clean = String(a.accountNumber || '').replace(/\D/g, '');
+      if (clean && !seededByCleanAcc.has(clean)) seededByCleanAcc.set(clean, a);
+    }
     try {
       const canonicalCbe = getCanonicalCbeRegisteredAccounts();
       for (const cbeAcc of canonicalCbe) {
         const clean = cbeAcc.accountNumber;
-        if (!clean || seeded.some(a => (a.accountNumber || '').replace(/\D/g, '') === clean)) continue;
-        seeded.push({
+        if (!clean || seededByCleanAcc.has(clean)) continue;
+        const entry: TruecallerBankAccount = {
           id: 'tc-acc-cbe-' + clean,
           bankKey: 'cbe',
           bankName: 'CBE',
@@ -714,9 +764,13 @@ export const TruecallerService = {
           balance: cbeAcc.balance,
           backgroundApp: 'tiktok',
           lastTransactionAt: new Date().toISOString(),
-        });
+        };
+        seeded.push(entry);
+        seededByCleanAcc.set(clean, entry);
       }
     } catch {}
+    _cachedTcAccounts = seeded;
+    _cachedTcAccountsAt = now;
     this.saveAccounts(seeded);
     return seeded;
   },
@@ -725,7 +779,7 @@ export const TruecallerService = {
     const clean = (accountNumber || '').replace(/\D/g, '');
     if (!clean) return;
     const accounts = this.getAccounts();
-    const targetIdx = accounts.findIndex(a => (a.accountNumber || '').replace(/\D/g, '') === clean);
+    const targetIdx = accounts.findIndex(a => String(a.accountNumber || '').replace(/\D/g, '') === clean);
     if (targetIdx !== -1) {
       accounts[targetIdx].balance = newBalance;
       this.saveAccounts(accounts);
@@ -739,13 +793,15 @@ export const TruecallerService = {
     const clean = (accountNumber || '').replace(/\D/g, '');
     if (!clean) return;
     const accounts = this.getAccounts();
-    const match = accounts.find(a => (a.accountNumber || '').replace(/\D/g, '') === clean);
+    const match = accounts.find(a => String(a.accountNumber || '').replace(/\D/g, '') === clean);
     if (match) {
       this.setActiveAccountId(match.id);
     }
   },
 
   saveAccounts(accounts: TruecallerBankAccount[]): void {
+    _cachedTcAccounts = accounts;
+    _cachedTcAccountsAt = Date.now();
     try {
       localStorage.setItem(STORAGE_TC_ACCOUNTS_KEY, JSON.stringify(accounts));
     } catch (e) {

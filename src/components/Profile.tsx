@@ -177,9 +177,11 @@ export default function Profile({
   useEffect(() => {
     setEditName(currentUser.name);
     setEditAccount(currentUser.accountNumber);
-    setEditBalance((currentUser.balance ?? 18450.50).toFixed(2));
-    setEditPhone(currentUser.phone);
-    setEditEmail(currentUser.email);
+    setEditName(currentUser.name || '');
+    setEditAccount(currentUser.accountNumber || '');
+    setEditBalance((Number(currentUser.balance) || 18450.50).toFixed(2));
+    setEditPhone(currentUser.phone || '');
+    setEditEmail(currentUser.email || '');
     setEditAccountType(currentUser.accountType || 'savings');
     setBiometrics(BiometricAuthService.isBiometricEnrolledForUser(currentUser.id));
   }, [currentUser]);
@@ -198,7 +200,7 @@ export default function Profile({
   // Fast memoized registered users list for instant switching
   const allRegisteredUsers = useMemo(() => {
     return LocalDb.getUsers();
-  }, [showAccountsModal]);
+  }, [showAccountsModal, currentUser]);
 
   // Forms
   const [showPinForm, setShowPinForm] = useState(false);
@@ -361,38 +363,53 @@ export default function Profile({
     setErrorMsg('');
     setSuccessMsg('');
 
-    if (!editName.trim()) {
-      setErrorMsg('Full Name cannot be empty.');
-      return;
-    }
-    const cleanEditAcc = editAccount.replace(/\D/g, '');
-    if (cleanEditAcc.length !== 13) {
-      setErrorMsg(`Bank account number must be exactly 13 digits (currently ${cleanEditAcc.length} digits). CBE account numbers cannot be less than or greater than 13 digits.`);
-      return;
-    }
+    try {
+      const trimmedName = editName.trim();
+      if (!trimmedName) {
+        setErrorMsg('Full Name cannot be empty.');
+        return;
+      }
+      const cleanEditAcc = editAccount.replace(/\D/g, '');
+      if (cleanEditAcc.length !== 13) {
+        setErrorMsg(`Bank account number must be exactly 13 digits (currently ${cleanEditAcc.length} digits). CBE account numbers cannot be less than or greater than 13 digits.`);
+        return;
+      }
 
-    const parsedBal = parseFloat(editBalance.replace(/,/g, ''));
-    if (isNaN(parsedBal) || parsedBal < 0) {
-      setErrorMsg('Please enter a valid non-negative account balance.');
-      return;
-    }
+      const parsedBal = parseFloat(String(editBalance || '0').replace(/,/g, ''));
+      if (isNaN(parsedBal) || parsedBal < 0) {
+        setErrorMsg('Please enter a valid non-negative account balance.');
+        return;
+      }
 
-    const updated = LocalDb.updateUserProfile(currentUser.id, {
-      name: editName.trim(),
-      accountNumber: cleanEditAcc,
-      phone: editPhone.trim(),
-      email: editEmail.trim(),
-      accountType: editAccountType,
-      balance: Math.round(parsedBal * 100) / 100
-    });
+      const roundedBal = Math.round(parsedBal * 100) / 100;
+      const updated = LocalDb.updateUserProfile(currentUser.id, {
+        name: trimmedName,
+        accountNumber: cleanEditAcc,
+        phone: (editPhone || '').trim(),
+        email: (editEmail || '').trim(),
+        accountType: editAccountType,
+        balance: roundedBal
+      });
 
-    if (updated) {
-      onUpdateUser(updated);
-      setSuccessMsg('Account details and balance updated successfully!');
-      setShowEditProfileModal(false);
-      setTimeout(() => setSuccessMsg(''), 4000);
-    } else {
-      setErrorMsg('Failed to update user profile.');
+      if (updated) {
+        onUpdateUser(updated);
+        setSuccessMsg('Account details and balance updated successfully!');
+        setShowEditProfileModal(false);
+        setTimeout(() => setSuccessMsg(''), 4000);
+
+        setTimeout(() => {
+          try {
+            SmsService.ensureAccount(updated.accountNumber, updated.name, updated.balance);
+            TruecallerService.syncBalance(updated.accountNumber, updated.balance);
+            window.dispatchEvent(new CustomEvent('cbe_balance_updated', { detail: { user: updated, balance: updated.balance } }));
+          } catch {}
+        }, 0);
+      } else {
+        setErrorMsg('Failed to update user profile.');
+      }
+    } catch (err) {
+      console.error('[Profile] Error updating profile:', err);
+      setErrorMsg('Unable to save account changes. Please try again.');
     }
   };
 
@@ -401,16 +418,18 @@ export default function Profile({
     setShowAccountsModal(false);
     if (targetUser.id === currentUser.id) return;
 
-    localStorage.setItem('tana_active_user_id', targetUser.id);
-    setEditName(targetUser.name);
-    setEditAccount(targetUser.accountNumber);
-    setEditBalance((targetUser.balance ?? 18450.50).toFixed(2));
-    setEditPhone(targetUser.phone);
-    setEditEmail(targetUser.email);
+    try {
+      localStorage.setItem('tana_active_user_id', targetUser.id);
+    } catch {}
+    setEditName(targetUser.name || '');
+    setEditAccount(targetUser.accountNumber || '');
+    setEditBalance((Number(targetUser.balance) || 18450.50).toFixed(2));
+    setEditPhone(targetUser.phone || '');
+    setEditEmail(targetUser.email || '');
     setEditAccountType(targetUser.accountType || 'savings');
     onUpdateUser(targetUser);
 
-    setSuccessMsg(`Switched to: ${targetUser.name}`);
+    setSuccessMsg(`Switched to: ${targetUser.name || targetUser.accountNumber}`);
     setTimeout(() => setSuccessMsg(''), 2500);
 
     // 2. Non-blocking asynchronous sync so UI switches instantaneously without stutter
@@ -422,7 +441,7 @@ export default function Profile({
         TruecallerService.setActiveAccountNumber(targetUser.accountNumber);
         window.dispatchEvent(new CustomEvent('cbe_account_switched', { detail: { user: targetUser } }));
         window.dispatchEvent(new CustomEvent('cbe_balance_updated', { detail: { user: targetUser, balance: targetUser.balance } }));
-        LocalDb.addAuditLog(targetUser.id, targetUser.email, 'USER_SWITCH_ACCOUNT', `Switched active session from ${currentUser.name} to ${targetUser.name} (A/C: ${targetUser.accountNumber}).`);
+        LocalDb.addAuditLog(targetUser.id, targetUser.email || '', 'USER_SWITCH_ACCOUNT', `Switched active session from ${currentUser.name} to ${targetUser.name} (A/C: ${targetUser.accountNumber}).`);
       } catch {}
     }, 0);
   };
@@ -431,60 +450,125 @@ export default function Profile({
     e.preventDefault();
     setErrorMsg('');
 
-    if (!newAccName.trim()) {
-      setErrorMsg('Account holder name is required.');
-      return;
-    }
-    const cleanNewAcc = newAccNumber.replace(/\D/g, '');
-    if (cleanNewAcc.length !== 13) {
-      setErrorMsg(`Account number must be exactly 13 digits (entered ${cleanNewAcc.length} digits).`);
-      return;
-    }
-
-    const users = LocalDb.getUsers();
-    const formattedPhone = newAccPhone.trim().startsWith('+251') 
-      ? newAccPhone.trim() 
-      : '+251' + newAccPhone.trim().replace(/^0/, '');
-
-    const parsedBalance = parseFloat(newAccInitialBalance) || 25000.00;
-
-    const newUser: UserProfile = {
-      id: 'user_' + Math.random().toString(36).substring(2, 9),
-      name: newAccName.trim(),
-      phone: formattedPhone || '+2519' + Math.floor(10000000 + Math.random() * 90000000).toString(),
-      email: newAccEmail.trim() || `${newAccName.toLowerCase().replace(/\s+/g, '')}@tana.demo`,
-      role: 'user',
-      status: 'active',
-      createdAt: new Date().toISOString(),
-      accountNumber: cleanNewAcc,
-      accountType: newAccType,
-      balance: parsedBalance,
-      availableBalance: parsedBalance,
-      biometricEnabled: false
-    };
-
-    users.push(newUser);
-    LocalDb.setUsers(users);
-
-    LocalDb.addAuditLog(newUser.id, newUser.email, 'USER_REGISTER_EXTRA', `Registered new account ${newUser.name} with A/C ${newUser.accountNumber}.`);
-    LocalDb.addNotification(newUser.id, 'Welcome to Tana Digital Bank!', `Account created with balance ETB ${parsedBalance.toLocaleString()}.`, 'success');
-
-    // Switch to newly created account
-    localStorage.setItem('tana_active_user_id', newUser.id);
-    onUpdateUser(newUser);
-    setShowNewAccountForm(false);
-    setShowAccountsModal(false);
-    setSuccessMsg(`New account for "${newUser.name}" (A/C: ${newUser.accountNumber}) created and activated!`);
-    setTimeout(() => setSuccessMsg(''), 5000);
-
     try {
-      SmsService.ensureAccount(newUser.accountNumber, newUser.name, newUser.balance);
-      SmsService.setActiveAccountNumber(newUser.accountNumber);
-      TruecallerService.syncBalance(newUser.accountNumber, newUser.balance);
-      TruecallerService.setActiveAccountNumber(newUser.accountNumber);
-      window.dispatchEvent(new CustomEvent('cbe_account_switched', { detail: { user: newUser } }));
-      window.dispatchEvent(new CustomEvent('cbe_balance_updated', { detail: { user: newUser, balance: newUser.balance } }));
-    } catch {}
+      const trimmedName = newAccName.trim();
+      if (!trimmedName) {
+        setErrorMsg('Account holder name is required.');
+        return;
+      }
+      const cleanNewAcc = newAccNumber.replace(/\D/g, '');
+      if (cleanNewAcc.length !== 13) {
+        setErrorMsg(`Account number must be exactly 13 digits (entered ${cleanNewAcc.length} digits).`);
+        return;
+      }
+
+      const rawPhone = (newAccPhone || '').trim();
+      const formattedPhone = rawPhone
+        ? (rawPhone.startsWith('+251') ? rawPhone : '+251' + rawPhone.replace(/^0/, ''))
+        : '+2519' + Math.floor(10000000 + Math.random() * 90000000).toString();
+
+      const parsedBalanceRaw = parseFloat(String(newAccInitialBalance || '').replace(/,/g, ''));
+      const parsedBalance = !isNaN(parsedBalanceRaw) && parsedBalanceRaw >= 0
+        ? Math.round(parsedBalanceRaw * 100) / 100
+        : 25000.00;
+
+      const safeEmailSlug = trimmedName.toLowerCase().replace(/[^a-z0-9]+/g, '') || 'user';
+      let activeNewUser: UserProfile | null = null;
+
+      LocalDb.withBatchedUpdates(() => {
+        const users = LocalDb.getUsers();
+        const existingIdx = users.findIndex(
+          u => String(u?.accountNumber || '').replace(/\D/g, '') === cleanNewAcc
+        );
+
+        if (existingIdx !== -1) {
+          const updatedExisting: UserProfile = {
+            ...users[existingIdx],
+            name: trimmedName,
+            phone: formattedPhone,
+            email: (newAccEmail || '').trim() || users[existingIdx].email || `${safeEmailSlug}@tana.demo`,
+            accountNumber: cleanNewAcc,
+            accountType: newAccType,
+            balance: parsedBalance,
+            availableBalance: parsedBalance,
+          };
+          users[existingIdx] = updatedExisting;
+          LocalDb.setUsers(users);
+          activeNewUser = updatedExisting;
+        } else {
+          const createdUser: UserProfile = {
+            id: 'user_' + Math.random().toString(36).substring(2, 9),
+            name: trimmedName,
+            phone: formattedPhone,
+            email: (newAccEmail || '').trim() || `${safeEmailSlug}@tana.demo`,
+            role: 'user',
+            status: 'active',
+            createdAt: new Date().toISOString(),
+            accountNumber: cleanNewAcc,
+            accountType: newAccType,
+            balance: parsedBalance,
+            availableBalance: parsedBalance,
+            biometricEnabled: false
+          };
+          users.push(createdUser);
+          LocalDb.setUsers(users);
+          activeNewUser = createdUser;
+        }
+
+        if (activeNewUser) {
+          LocalDb.registerNewAccount({
+            accountNumber: activeNewUser.accountNumber,
+            accountName: activeNewUser.name,
+            bankName: 'Commercial Bank of Ethiopia',
+            phone: activeNewUser.phone,
+            isVerified: true,
+            accountType: activeNewUser.accountType === 'cbe_birr'
+              ? 'CBE Birr'
+              : activeNewUser.accountType === 'wadiah'
+                ? 'CBE Noor'
+                : activeNewUser.accountType === 'checking'
+                  ? 'Current Account'
+                  : 'Saving Account',
+            balance: activeNewUser.balance,
+            userId: activeNewUser.id,
+          });
+
+          try {
+            LocalDb.addAuditLog(activeNewUser.id, activeNewUser.email || '', 'USER_REGISTER_EXTRA', `Registered new account ${activeNewUser.name} with A/C ${activeNewUser.accountNumber}.`);
+            LocalDb.addNotification(activeNewUser.id, 'Welcome to Tana Digital Bank!', `Account created with balance ETB ${parsedBalance.toLocaleString()}.`, 'success');
+          } catch {}
+        }
+      });
+
+      if (!activeNewUser) {
+        setErrorMsg('Unable to register account. Please try again.');
+        return;
+      }
+
+      const finalUser: UserProfile = activeNewUser;
+      try {
+        localStorage.setItem('tana_active_user_id', finalUser.id);
+      } catch {}
+      onUpdateUser(finalUser);
+      setShowNewAccountForm(false);
+      setShowAccountsModal(false);
+      setSuccessMsg(`New account for "${finalUser.name}" (A/C: ${finalUser.accountNumber}) created and activated!`);
+      setTimeout(() => setSuccessMsg(''), 5000);
+
+      setTimeout(() => {
+        try {
+          SmsService.ensureAccount(finalUser.accountNumber, finalUser.name, finalUser.balance);
+          SmsService.setActiveAccountNumber(finalUser.accountNumber);
+          TruecallerService.syncBalance(finalUser.accountNumber, finalUser.balance);
+          TruecallerService.setActiveAccountNumber(finalUser.accountNumber);
+          window.dispatchEvent(new CustomEvent('cbe_account_switched', { detail: { user: finalUser } }));
+          window.dispatchEvent(new CustomEvent('cbe_balance_updated', { detail: { user: finalUser, balance: finalUser.balance } }));
+        } catch {}
+      }, 0);
+    } catch (err) {
+      console.error('[Profile] Error registering new account:', err);
+      setErrorMsg('Failed to register new account. Please check your details and try again.');
+    }
   };
 
   const syncUserBiometricFlag = (enabled: boolean) => {
@@ -2648,7 +2732,7 @@ export default function Profile({
       {/* ================= EDIT PROFILE & ACCOUNT NUMBER MODAL ================= */}
       {showEditProfileModal && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-in fade-in duration-200">
-          <div className="bg-white rounded-3xl p-6 max-w-sm w-full shadow-2xl border border-gray-100 relative animate-in zoom-in-95 duration-200">
+          <div className="bg-white rounded-3xl p-6 max-w-sm w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-gray-100 relative animate-in zoom-in-95 duration-200">
             <div className="flex items-center justify-between pb-3 border-b border-gray-100">
               <div className="flex items-center gap-2">
                 <div className="p-2 bg-purple-50 text-[#70189F] rounded-xl">
@@ -2851,15 +2935,26 @@ export default function Profile({
                 <div className="space-y-2 max-h-[42vh] overflow-y-auto pr-1">
                   {allRegisteredUsers
                     .filter((u) => {
+                      if (!u) return false;
                       if (!accountsSearchTerm.trim()) return true;
                       const q = accountsSearchTerm.toLowerCase();
                       const digits = q.replace(/\D/g, '');
-                      const matchName = u.name.toLowerCase().includes(q);
-                      const matchAcc = digits.length > 0 && u.accountNumber.includes(digits);
+                      const matchName = String(u.name || '').toLowerCase().includes(q);
+                      const matchAcc = digits.length > 0 && String(u.accountNumber || '').includes(digits);
                       return matchName || matchAcc;
                     })
                     .map((u) => {
-                      const isCurrent = u.id === currentUser.id || (Boolean(u.accountNumber) && Boolean(currentUser.accountNumber) && u.accountNumber.replace(/\D/g, '') === currentUser.accountNumber.replace(/\D/g, ''));
+                      const safeName = String(u.name || u.accountNumber || 'Customer');
+                      const safeAcc = String(u.accountNumber || '');
+                      const safeBal = typeof u.balance === 'number' && !Number.isNaN(u.balance) ? u.balance : 0;
+                      const initials = safeName
+                        .split(/\s+/)
+                        .filter(Boolean)
+                        .map(n => n[0])
+                        .join('')
+                        .slice(0, 2)
+                        .toUpperCase() || 'CB';
+                      const isCurrent = u.id === currentUser.id || (Boolean(safeAcc) && Boolean(currentUser.accountNumber) && safeAcc.replace(/\D/g, '') === String(currentUser.accountNumber).replace(/\D/g, ''));
                       return (
                         <div
                           key={u.id}
@@ -2874,19 +2969,19 @@ export default function Profile({
                           <div className={`w-9 h-9 rounded-full flex items-center justify-center font-bold text-xs flex-shrink-0 ${
                             isCurrent ? 'bg-[#70189F] text-amber-300' : 'bg-gray-200 text-gray-700'
                           }`}>
-                            {u.name.split(' ').map(n => n[0]).join('').slice(0, 2)}
+                            {initials}
                           </div>
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
-                              <p className="text-xs font-bold text-gray-900 truncate">{u.name}</p>
+                              <p className="text-xs font-bold text-gray-900 truncate">{safeName}</p>
                               {isCurrent && (
                                 <span className="bg-[#70189F] text-white text-[9px] font-bold px-1.5 py-0.2 rounded-md">
                                   Active
                                 </span>
                               )}
                             </div>
-                            <p className="text-[11px] font-mono text-purple-900 font-semibold truncate">A/C: {u.accountNumber}</p>
-                            <p className="text-[10px] text-gray-500 font-mono">ETB {u.balance.toLocaleString()}</p>
+                            <p className="text-[11px] font-mono text-purple-900 font-semibold truncate">A/C: {safeAcc}</p>
+                            <p className="text-[10px] text-gray-500 font-mono">ETB {safeBal.toLocaleString()}</p>
                           </div>
                         </div>
 

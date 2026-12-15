@@ -708,14 +708,19 @@ export default function TruecallerSimulator({ onBack }: TruecallerSimulatorProps
     }
   }, []);
 
-  // Listen for external transaction & account-switch updates
+  // Listen for external transaction & account-switch updates (debounced to avoid event storms)
   useEffect(() => {
-    const handleUpdate = () => {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const refreshNow = () => {
       setAccounts(TruecallerService.getAccounts());
       setAlerts(TruecallerService.getAlerts());
       try {
         setRawAppTransactions(LocalDb.getTransactions());
       } catch {}
+    };
+    const handleUpdate = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(refreshNow, 60);
     };
     const handleExternalAccountSwitch = (e: Event) => {
       const detail = (e as CustomEvent<{ user?: { accountNumber?: string }; account?: { id?: string; accountNumber?: string } }>).detail;
@@ -744,6 +749,7 @@ export default function TruecallerSimulator({ onBack }: TruecallerSimulatorProps
     window.addEventListener('sms-updated', handleUpdate);
     window.addEventListener('storage', handleUpdate);
     return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
       window.removeEventListener('tc_alerts_updated', handleUpdate);
       window.removeEventListener('truecaller_updated', handleUpdate);
       window.removeEventListener('tc_popdown_dismissed', handleUpdate);

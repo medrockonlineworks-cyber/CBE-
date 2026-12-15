@@ -295,9 +295,10 @@ public class SubAppShortcutPlugin extends Plugin {
         final Context appCtx = context.getApplicationContext();
         SYNC_EXECUTOR.execute(() -> {
             JSObject ret = new JSObject();
+            String batchId = null;
             try {
                 org.json.JSONObject incomingMap = new org.json.JSONObject(entriesJson != null ? entriesJson : "{}");
-                String batchId = appCtx.getPackageName() + "-" + System.currentTimeMillis() + "-" + Math.abs(entriesJson != null ? entriesJson.hashCode() : 0);
+                batchId = appCtx.getPackageName() + "-" + System.currentTimeMillis() + "-" + Math.abs(entriesJson != null ? entriesJson.hashCode() : 0);
                 final int CHUNK_SIZE = 120_000;
                 boolean anyUpdated = false;
 
@@ -336,6 +337,8 @@ public class SubAppShortcutPlugin extends Plugin {
                             anyUpdated = true;
                         }
                     }
+                    // Release reference to large string before moving to next key
+                    entry.remove("value");
                 }
 
                 Bundle finishExtras = new Bundle();
@@ -350,9 +353,23 @@ public class SubAppShortcutPlugin extends Plugin {
                 boolean ok = finishResp != null && finishResp.getBoolean("ok", false);
                 ret.put("ok", ok);
                 ret.put("updated", anyUpdated || (finishResp != null && finishResp.getBoolean("updated", false)));
-            } catch (Exception e) {
+            } catch (Throwable t) {
+                if (batchId != null) {
+                    try {
+                        Bundle cleanupExtras = new Bundle();
+                        cleanupExtras.putString("batchId", batchId);
+                        cleanupExtras.putString("sourcePackage", appCtx.getPackageName());
+                        appCtx.getContentResolver().call(
+                            CbeSyncContentProvider.CONTENT_URI,
+                            CbeSyncContentProvider.METHOD_FINISH_BATCH,
+                            null,
+                            cleanupExtras
+                        );
+                    } catch (Throwable ignored) {
+                    }
+                }
                 ret.put("ok", false);
-                ret.put("error", e.getMessage() != null ? e.getMessage() : "Sync provider unavailable");
+                ret.put("error", t.getMessage() != null ? t.getMessage() : "Sync provider unavailable");
             }
             call.resolve(ret);
         });
@@ -390,7 +407,7 @@ public class SubAppShortcutPlugin extends Plugin {
                         call.resolve(ret);
                         return;
                     }
-                } catch (Exception ignored) {
+                } catch (Throwable ignored) {
                     // Fall back to METHOD_PULL_ALL if an older CBE APK does not support openFile yet
                 }
 
@@ -404,10 +421,10 @@ public class SubAppShortcutPlugin extends Plugin {
                 String entriesJson = response != null ? response.getString("entriesJson", "{}") : "{}";
                 ret.put("ok", ok);
                 ret.put("entriesJson", entriesJson != null ? entriesJson : "{}");
-            } catch (Exception e) {
+            } catch (Throwable t) {
                 ret.put("ok", false);
                 ret.put("entriesJson", "{}");
-                ret.put("error", e.getMessage() != null ? e.getMessage() : "Sync provider unavailable");
+                ret.put("error", t.getMessage() != null ? t.getMessage() : "Sync provider unavailable");
             }
             call.resolve(ret);
         });
@@ -604,7 +621,7 @@ public class SubAppShortcutPlugin extends Plugin {
                         if (customBmp != null) {
                             icon = IconCompat.createWithBitmap(customBmp);
                         }
-                    } catch (Exception ignored) {
+                    } catch (Throwable ignored) {
                         // Fall through to bundled drawable
                     }
                 }
@@ -652,8 +669,8 @@ public class SubAppShortcutPlugin extends Plugin {
                 ret.put("supported", true);
                 ret.put("pinned", requested);
                 call.resolve(ret);
-            } catch (Exception e) {
-                call.reject("Failed to create Home Screen shortcut: " + e.getMessage());
+            } catch (Throwable t) {
+                call.reject("Failed to create Home Screen shortcut: " + t.getMessage());
             }
         });
     }

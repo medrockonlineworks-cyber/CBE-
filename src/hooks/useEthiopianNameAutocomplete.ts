@@ -76,39 +76,58 @@ export function useEthiopianNameAutocomplete({
     }
   }, [getSearchTerm, maxSuggestions, genderFilter, suggestFullNames]);
 
+  // Cleanup pending debounce timer on unmount
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+      }
+    };
+  }, []);
+
   // Trigger search when isOpen becomes true or query changes
-  const triggerSearch = useCallback((newQuery: string) => {
+  const triggerSearch = useCallback((newQuery: string, immediate = false) => {
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
     }
 
     const currentToken = ++requestTokenRef.current;
 
-    // Run immediately for responsive local experience
-    performSearch(newQuery, currentToken);
-  }, [performSearch]);
+    if (immediate || debounceMs <= 0) {
+      performSearch(newQuery, currentToken);
+      return;
+    }
+
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      performSearch(newQuery, currentToken);
+    }, debounceMs);
+  }, [debounceMs, performSearch]);
 
   // Synchronize when initialValue changes externally
   useEffect(() => {
     if (initialValue !== undefined && initialValue !== query) {
       setQuery(initialValue);
       if (isOpen) {
-        triggerSearch(initialValue);
+        triggerSearch(initialValue, true);
       }
     }
-  }, [initialValue, isOpen, triggerSearch]);
+    // Intentionally depend only on initialValue to prevent stale re-sync loops
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialValue]);
 
   // When dropdown opens, immediately load matching or popular suggestions
   const handleOpenDropdown = useCallback(() => {
     setIsOpen(true);
-    triggerSearch(query);
+    triggerSearch(query, true);
   }, [query, triggerSearch]);
 
   // Listen for database changes to refresh suggestions live
   useEffect(() => {
     const handleDbUpdate = () => {
       if (isOpen) {
-        triggerSearch(query);
+        triggerSearch(query, true);
       }
     };
     window.addEventListener('ethiopian_names_updated', handleDbUpdate);
@@ -120,7 +139,7 @@ export function useEthiopianNameAutocomplete({
     setQuery(val);
     setIsOpen(true);
     onChange?.(val);
-    triggerSearch(val);
+    triggerSearch(val, false);
   }, [onChange, triggerSearch]);
 
   const handleSelect = useCallback((suggestion: EthiopianNameSearchResult | EthiopianName | EthiopianFullNameSuggestion | string) => {

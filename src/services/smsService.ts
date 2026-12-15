@@ -513,45 +513,88 @@ const INITIAL_DEMO_MESSAGES: SmsMessage[] = [
   },
 ];
 
+let _cachedSmsAccounts: SmsAccount[] | null = null;
+let _cachedSmsAccountsAt = 0;
+
+if (typeof window !== 'undefined') {
+  const invalidateSmsAccountCache = () => {
+    _cachedSmsAccounts = null;
+    _cachedSmsAccountsAt = 0;
+  };
+  window.addEventListener('cbe_accounts_updated', invalidateSmsAccountCache);
+  window.addEventListener('tana_data_updated', invalidateSmsAccountCache);
+  window.addEventListener('cbe_crossapp_synced', invalidateSmsAccountCache);
+  window.addEventListener('sms-accounts-updated', invalidateSmsAccountCache);
+  window.addEventListener('storage', invalidateSmsAccountCache);
+}
+
 export class SmsService {
+  static invalidateCache(): void {
+    _cachedSmsAccounts = null;
+    _cachedSmsAccountsAt = 0;
+  }
+
   /**
    * Retrieves registered message accounts.
    */
   static getAccounts(): SmsAccount[] {
     try {
       if (typeof window === 'undefined') return INITIAL_DEMO_ACCOUNTS;
+      const now = Date.now();
+      if (_cachedSmsAccounts && now - _cachedSmsAccountsAt < 1500) {
+        return _cachedSmsAccounts;
+      }
+
       const raw = localStorage.getItem(STORAGE_ACCOUNTS_KEY);
       if (raw === null) {
-        localStorage.setItem(STORAGE_ACCOUNTS_KEY, JSON.stringify(INITIAL_DEMO_ACCOUNTS));
-        return INITIAL_DEMO_ACCOUNTS;
+        _cachedSmsAccounts = [...INITIAL_DEMO_ACCOUNTS];
+        _cachedSmsAccountsAt = now;
+        try {
+          localStorage.setItem(STORAGE_ACCOUNTS_KEY, JSON.stringify(_cachedSmsAccounts));
+        } catch {}
+        return _cachedSmsAccounts;
       }
-      const list: SmsAccount[] = JSON.parse(raw);
-      if (!Array.isArray(list)) return INITIAL_DEMO_ACCOUNTS;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return INITIAL_DEMO_ACCOUNTS;
+      const list: SmsAccount[] = parsed.filter((a): a is SmsAccount => Boolean(a && typeof a === 'object'));
+
+      const byCleanAcc = new Map<string, SmsAccount>();
+      for (const a of list) {
+        const clean = String(a.accountNumber || '').replace(/\D/g, '');
+        if (clean && !byCleanAcc.has(clean)) {
+          byCleanAcc.set(clean, a);
+        }
+      }
 
       let modified = false;
-      ALL_NEW_REGISTERED_ENTRIES.forEach(e => {
-        const existing = list.find(a => a.accountNumber === e.accountNumber);
+      for (const e of ALL_NEW_REGISTERED_ENTRIES) {
+        const clean = String(e.accountNumber || '').replace(/\D/g, '');
+        if (!clean) continue;
+        const existing = byCleanAcc.get(clean);
         if (!existing) {
-          list.push({
+          const item: SmsAccount = {
             accountNumber: e.accountNumber,
             accountName: e.name,
             bankName: e.bankName,
             balance: e.balance,
             lastUpdated: new Date().toISOString()
-          });
+          };
+          list.push(item);
+          byCleanAcc.set(clean, item);
           modified = true;
         } else if (existing.balance > 50000) {
           existing.balance = e.balance;
           modified = true;
         }
-      });
-      // Always register and synchronize ALL CBE accounts (tana_users, tana_accounts, tana_custom_directory_accounts)
+      }
+
+      // Always register and synchronize ALL CBE accounts (tana_users, tana_accounts, tana_custom_directory_accounts) in O(N)
       try {
         const canonicalCbe = getCanonicalCbeRegisteredAccounts();
         for (const cbeAcc of canonicalCbe) {
           const clean = cbeAcc.accountNumber;
           if (!clean) continue;
-          const target = list.find(a => (a.accountNumber || '').replace(/\D/g, '') === clean);
+          const target = byCleanAcc.get(clean);
           if (target) {
             if (target.balance !== cbeAcc.balance) {
               target.balance = cbeAcc.balance;
@@ -562,18 +605,22 @@ export class SmsService {
               modified = true;
             }
           } else {
-            list.push({
+            const item: SmsAccount = {
               accountNumber: clean,
               accountName: cbeAcc.accountName,
               bankName: cbeAcc.bankName || 'Commercial Bank of Ethiopia',
               balance: cbeAcc.balance,
               lastUpdated: new Date().toISOString(),
-            });
+            };
+            list.push(item);
+            byCleanAcc.set(clean, item);
             modified = true;
           }
         }
       } catch {}
 
+      _cachedSmsAccounts = list;
+      _cachedSmsAccountsAt = now;
       if (modified) {
         this.saveAccounts(list, false);
       }
@@ -587,7 +634,7 @@ export class SmsService {
     const clean = (accountNumber || '').replace(/\D/g, '');
     if (!clean) return;
     const accounts = this.getAccounts();
-    const targetIdx = accounts.findIndex(a => (a.accountNumber || '').replace(/\D/g, '') === clean);
+    const targetIdx = accounts.findIndex(a => String(a.accountNumber || '').replace(/\D/g, '') === clean);
     if (targetIdx !== -1) {
       accounts[targetIdx].balance = newBalance;
       accounts[targetIdx].lastUpdated = new Date().toISOString();
@@ -599,6 +646,8 @@ export class SmsService {
    * Saves accounts list to local storage.
    */
   private static saveAccounts(accounts: SmsAccount[], notify: boolean = true): void {
+    _cachedSmsAccounts = accounts;
+    _cachedSmsAccountsAt = Date.now();
     try {
       if (typeof window === 'undefined') return;
       localStorage.setItem(STORAGE_ACCOUNTS_KEY, JSON.stringify(accounts));
@@ -616,13 +665,18 @@ export class SmsService {
   static ensureAccountsBatch(entries: Array<{ accountNumber: string; accountName?: string; balance?: number }>): void {
     try {
       const accounts = this.getAccounts();
+      const byCleanAcc = new Map<string, SmsAccount>();
+      for (const a of accounts) {
+        const clean = String(a.accountNumber || '').replace(/\D/g, '');
+        if (clean && !byCleanAcc.has(clean)) byCleanAcc.set(clean, a);
+      }
       let modified = false;
 
       for (const e of entries) {
         const cleanNum = String(e.accountNumber || '').replace(/\D/g, '');
         if (!cleanNum) continue;
 
-        const existing = accounts.find(a => String(a.accountNumber || '').replace(/\D/g, '') === cleanNum);
+        const existing = byCleanAcc.get(cleanNum);
         if (existing) {
           if (e.accountName && existing.accountName !== e.accountName) {
             existing.accountName = e.accountName;
@@ -633,13 +687,15 @@ export class SmsService {
             modified = true;
           }
         } else {
-          accounts.push({
+          const item: SmsAccount = {
             accountNumber: cleanNum,
             accountName: e.accountName || 'CBE Account Holder',
             bankName: 'Commercial Bank of Ethiopia',
             balance: e.balance ?? 1000.0,
             lastUpdated: new Date().toISOString(),
-          });
+          };
+          accounts.push(item);
+          byCleanAcc.set(cleanNum, item);
           modified = true;
         }
       }
@@ -734,7 +790,9 @@ export class SmsService {
       let list: SmsMessage[] = [];
       if (raw === null) {
         list = [...INITIAL_DEMO_MESSAGES];
-        localStorage.setItem(STORAGE_MESSAGES_KEY, JSON.stringify(list));
+        try {
+          localStorage.setItem(STORAGE_MESSAGES_KEY, JSON.stringify(list));
+        } catch {}
       } else {
         list = JSON.parse(raw);
         if (!Array.isArray(list)) {
@@ -749,7 +807,9 @@ export class SmsService {
               m => m.id?.startsWith('sms-cbe-img1139-')
             );
             list.unshift(...seed1139);
-            localStorage.setItem(STORAGE_MESSAGES_KEY, JSON.stringify(list));
+            try {
+              localStorage.setItem(STORAGE_MESSAGES_KEY, JSON.stringify(list));
+            } catch {}
           }
 
           let listNeedsResave = false;
@@ -808,7 +868,9 @@ export class SmsService {
             }
           });
           if (listNeedsResave) {
-            localStorage.setItem(STORAGE_MESSAGES_KEY, JSON.stringify(list));
+            try {
+              localStorage.setItem(STORAGE_MESSAGES_KEY, JSON.stringify(list));
+            } catch {}
           }
         }
       }

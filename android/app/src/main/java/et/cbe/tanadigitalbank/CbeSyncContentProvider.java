@@ -16,10 +16,12 @@ import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.json.JSONObject;
@@ -46,8 +48,23 @@ public class CbeSyncContentProvider extends ContentProvider {
     private static final String LEGACY_SYNC_PREFS_NAME = "cbe_cross_apk_sync_store_v1";
     private static final String STORE_FILE_NAME = "cbe_cross_apk_sync_store_v2.json";
 
+    private static final class PendingKeyUpdate {
+        final String key;
+        final String value;
+        final long updatedAt;
+        final boolean seedOnly;
+
+        PendingKeyUpdate(String key, String value, long updatedAt, boolean seedOnly) {
+            this.key = key;
+            this.value = value;
+            this.updatedAt = updatedAt;
+            this.seedOnly = seedOnly;
+        }
+    }
+
     private static final Object STORE_LOCK = new Object();
     private static final Map<String, String[]> PENDING_CHUNKS = new HashMap<>();
+    private static final Map<String, List<PendingKeyUpdate>> PENDING_BATCH_UPDATES = new HashMap<>();
     private static final Map<String, Boolean> BATCH_WRITTEN = new HashMap<>();
 
     private static final Set<String> TRUSTED_PACKAGES = new HashSet<>(Arrays.asList(
@@ -91,7 +108,7 @@ public class CbeSyncContentProvider extends ContentProvider {
                 if (!json.trim().isEmpty()) {
                     return new JSONObject(json);
                 }
-            } catch (Exception ignored) {
+            } catch (Throwable ignored) {
             }
         }
 
@@ -107,14 +124,14 @@ public class CbeSyncContentProvider extends ContentProvider {
                     if (key == null || !(rawVal instanceof String)) continue;
                     try {
                         migrated.put(key, new JSONObject((String) rawVal));
-                    } catch (Exception ignored) {
+                    } catch (Throwable ignored) {
                     }
                 }
             }
             if (migrated.length() > 0) {
                 saveStoreLocked(context, migrated);
             }
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
         }
         return migrated;
     }
@@ -122,18 +139,23 @@ public class CbeSyncContentProvider extends ContentProvider {
     private void saveStoreLocked(Context context, JSONObject store) {
         File target = getStoreFile(context);
         File tmp = new File(context.getFilesDir(), STORE_FILE_NAME + ".tmp");
+        byte[] bytes;
+        try {
+            bytes = store.toString().getBytes(StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            return;
+        }
         try (FileOutputStream fos = new FileOutputStream(tmp)) {
-            byte[] bytes = store.toString().getBytes(StandardCharsets.UTF_8);
             fos.write(bytes);
             fos.getFD().sync();
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             return;
         }
         if (!tmp.renameTo(target)) {
             // Fallback direct overwrite if rename failed
             try (FileOutputStream fos = new FileOutputStream(target)) {
-                fos.write(store.toString().getBytes(StandardCharsets.UTF_8));
-            } catch (Exception ignored) {
+                fos.write(bytes);
+            } catch (Throwable ignored) {
             }
             //noinspection ResultOfMethodCallIgnored
             tmp.delete();
@@ -205,12 +227,14 @@ public class CbeSyncContentProvider extends ContentProvider {
         }
 
         if (METHOD_PUSH_CHUNK.equals(method)) {
+            String batchIdForCleanup = null;
             try {
                 if (extras == null) {
                     result.putBoolean("ok", false);
                     return result;
                 }
                 String batchId = extras.getString("batchId", "default");
+                batchIdForCleanup = batchId;
                 String key = extras.getString("key", "");
                 int chunkIndex = extras.getInt("chunkIndex", 0);
                 int totalChunks = Math.max(1, extras.getInt("totalChunks", 1));
@@ -254,36 +278,61 @@ public class CbeSyncContentProvider extends ContentProvider {
                     }
 
                     if (assembled != null) {
-                        JSONObject store = loadStoreLocked(context);
-                        boolean written = applySingleKeyLocked(store, key, assembled, updatedAt, seedOnly);
-                        if (written) {
-                            saveStoreLocked(context, store);
-                            BATCH_WRITTEN.put(batchId, Boolean.TRUE);
+                        // Queue key update in memory and commit once during METHOD_FINISH_BATCH
+                        // to avoid loading/parsing/rewriting the multi-MB JSON store once per key.
+                        List<PendingKeyUpdate> batchUpdates = PENDING_BATCH_UPDATES.get(batchId);
+                        if (batchUpdates == null) {
+                            if (PENDING_BATCH_UPDATES.size() > 8) {
+                                PENDING_BATCH_UPDATES.clear();
+                            }
+                            batchUpdates = new ArrayList<>();
+                            PENDING_BATCH_UPDATES.put(batchId, batchUpdates);
                         }
-                        result.putBoolean("updated", written);
+                        for (int idx = batchUpdates.size() - 1; idx >= 0; idx--) {
+                            if (key.equals(batchUpdates.get(idx).key)) {
+                                batchUpdates.remove(idx);
+                            }
+                        }
+                        batchUpdates.add(new PendingKeyUpdate(key, assembled, updatedAt, seedOnly));
+                        result.putBoolean("queued", true);
                     }
                 }
                 result.putBoolean("ok", true);
-            } catch (Exception e) {
+            } catch (Throwable t) {
+                if (batchIdForCleanup != null) {
+                    synchronized (STORE_LOCK) {
+                        PENDING_BATCH_UPDATES.remove(batchIdForCleanup);
+                        String prefix = batchIdForCleanup + "::";
+                        Iterator<String> it = PENDING_CHUNKS.keySet().iterator();
+                        while (it.hasNext()) {
+                            if (it.next().startsWith(prefix)) {
+                                it.remove();
+                            }
+                        }
+                    }
+                }
                 result.putBoolean("ok", false);
-                result.putString("error", e.getMessage());
+                result.putString("error", t.getMessage());
             }
             return result;
         }
 
         if (METHOD_FINISH_BATCH.equals(method)) {
+            String batchIdForCleanup = null;
             try {
                 String batchId = extras != null ? extras.getString("batchId", "default") : "default";
+                batchIdForCleanup = batchId;
                 String sourcePackage = extras != null ? extras.getString("sourcePackage", "") : "";
                 if (sourcePackage == null || sourcePackage.isEmpty()) {
                     String calling = getCallingPackage();
                     sourcePackage = calling != null ? calling : context.getPackageName();
                 }
 
-                boolean anyWritten;
+                boolean anyWritten = false;
                 synchronized (STORE_LOCK) {
-                    Boolean flag = BATCH_WRITTEN.remove(batchId);
-                    anyWritten = Boolean.TRUE.equals(flag);
+                    List<PendingKeyUpdate> batchUpdates = PENDING_BATCH_UPDATES.remove(batchId);
+                    Boolean legacyFlag = BATCH_WRITTEN.remove(batchId);
+
                     // Clean up any abandoned partial chunks for this batchId
                     String prefix = batchId + "::";
                     Iterator<String> it = PENDING_CHUNKS.keySet().iterator();
@@ -291,6 +340,22 @@ public class CbeSyncContentProvider extends ContentProvider {
                         if (it.next().startsWith(prefix)) {
                             it.remove();
                         }
+                    }
+
+                    if (batchUpdates != null && !batchUpdates.isEmpty()) {
+                        JSONObject store = loadStoreLocked(context);
+                        for (int i = 0; i < batchUpdates.size(); i++) {
+                            PendingKeyUpdate u = batchUpdates.get(i);
+                            if (applySingleKeyLocked(store, u.key, u.value, u.updatedAt, u.seedOnly)) {
+                                anyWritten = true;
+                            }
+                        }
+                        batchUpdates.clear();
+                        if (anyWritten) {
+                            saveStoreLocked(context, store);
+                        }
+                    } else if (Boolean.TRUE.equals(legacyFlag)) {
+                        anyWritten = true;
                     }
                 }
 
@@ -300,9 +365,15 @@ public class CbeSyncContentProvider extends ContentProvider {
 
                 result.putBoolean("ok", true);
                 result.putBoolean("updated", anyWritten);
-            } catch (Exception e) {
+            } catch (Throwable t) {
+                if (batchIdForCleanup != null) {
+                    synchronized (STORE_LOCK) {
+                        PENDING_BATCH_UPDATES.remove(batchIdForCleanup);
+                        BATCH_WRITTEN.remove(batchIdForCleanup);
+                    }
+                }
                 result.putBoolean("ok", false);
-                result.putString("error", e.getMessage());
+                result.putString("error", t.getMessage());
             }
             return result;
         }
@@ -315,7 +386,7 @@ public class CbeSyncContentProvider extends ContentProvider {
                 }
                 result.putBoolean("ok", true);
                 result.putString("entriesJson", json);
-            } catch (Exception e) {
+            } catch (Throwable t) {
                 result.putBoolean("ok", false);
                 result.putString("entriesJson", "{}");
             }
@@ -361,9 +432,9 @@ public class CbeSyncContentProvider extends ContentProvider {
 
                 result.putBoolean("ok", true);
                 result.putBoolean("updated", anyWritten);
-            } catch (Exception e) {
+            } catch (Throwable t) {
                 result.putBoolean("ok", false);
-                result.putString("error", e.getMessage());
+                result.putString("error", t.getMessage());
             }
             return result;
         }

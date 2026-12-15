@@ -175,6 +175,8 @@ class CrossAppSyncEngine {
   private isApplyingRemote = false;
   private lastHashes: Record<string, string> = {};
   private channel: BroadcastChannel | null = null;
+  private pushInFlight: Promise<boolean> | null = null;
+  private queuedPushAgain = false;
 
   public getBucketKey(): string {
     try {
@@ -866,7 +868,9 @@ class CrossAppSyncEngine {
 
         if (CLEARABLE_SYNC_KEYS.has(key) && remote.value === '') {
           if (currentVal !== null && remoteUpdatedAt > currentLocalTs) {
-            localStorage.removeItem(key);
+            try {
+              localStorage.removeItem(key);
+            } catch {}
             localTs[key] = remoteUpdatedAt || Date.now();
             this.lastHashes[key] = 'EMPTY';
             anyApplied = true;
@@ -932,7 +936,12 @@ class CrossAppSyncEngine {
         }
 
         if (resolvedValue !== null) {
-          localStorage.setItem(key, resolvedValue);
+          try {
+            localStorage.setItem(key, resolvedValue);
+          } catch {
+            // Non-fatal on tight WebView storage quota
+            continue;
+          }
           localTs[key] = Math.max(currentLocalTs, remoteUpdatedAt || Date.now());
           this.lastHashes[key] = this.computeHash(resolvedValue);
           anyApplied = true;
@@ -1250,57 +1259,78 @@ class CrossAppSyncEngine {
 
   public async pushChangedNow(forceKeys?: readonly string[]): Promise<boolean> {
     if (typeof window === 'undefined' || this.isApplyingRemote) return false;
-    const changed = this.snapshotChangedKeys(forceKeys);
-    if (Object.keys(changed).length === 0) return false;
-
-    try {
-      this.channel?.postMessage({ type: 'SYNC_PATCH', entries: changed });
-    } catch {}
-
-    let nativePushed = false;
-    if (Capacitor.isNativePlatform()) {
-      try {
-        const res = await NativeCrossApkSync.pushNativeSyncEntries({
-          entriesJson: JSON.stringify(changed),
-          seedOnly: false,
-        });
-        nativePushed = Boolean(res?.ok);
-      } catch {
-        // Non-fatal
-      }
+    if (this.pushInFlight) {
+      this.queuedPushAgain = true;
+      return this.pushInFlight;
     }
 
-    // When running inside a native Android APK with paired standalone web sub-apps, also push sync state to bridgeOrigin
-    const pairedLinks = this.getPairedSubAppLinks();
-    if (Capacitor.isNativePlatform() && pairedLinks.length === 0) return nativePushed || true;
+    const executePush = async (): Promise<boolean> => {
+      let anyResult = false;
+      do {
+        this.queuedPushAgain = false;
+        const changed = this.snapshotChangedKeys(forceKeys);
+        if (Object.keys(changed).length === 0) continue;
 
-    const targetKeys = new Set<string>([this.getBucketKey()]);
-    for (const link of pairedLinks) {
-      if (link.pairId) targetKeys.add(link.pairId);
-      if (link.bucketKey) targetKeys.add(link.bucketKey);
-    }
-    const subSlug = this.detectSubAppSlugFromPath();
-    if (subSlug) {
-      targetKeys.add(this.getOrCreatePermanentPairId(subSlug));
-    }
-
-    let anyOk = nativePushed;
-    const baseUrl = this.getBridgeBaseUrl();
-    await Promise.all(
-      Array.from(targetKeys).map(async (bucketKey) => {
         try {
-          const res = await fetch(`${baseUrl}/api/sync/state`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ key: bucketKey, entries: changed }),
-          });
-          if (res.ok) anyOk = true;
-        } catch {
-          // Non-fatal
+          this.channel?.postMessage({ type: 'SYNC_PATCH', entries: changed });
+        } catch {}
+
+        let nativePushed = false;
+        if (Capacitor.isNativePlatform()) {
+          try {
+            const res = await NativeCrossApkSync.pushNativeSyncEntries({
+              entriesJson: JSON.stringify(changed),
+              seedOnly: false,
+            });
+            nativePushed = Boolean(res?.ok);
+          } catch {
+            // Non-fatal
+          }
         }
-      })
-    );
-    return anyOk;
+
+        // When running inside a native Android APK with paired standalone web sub-apps, also push sync state to bridgeOrigin
+        const pairedLinks = this.getPairedSubAppLinks();
+        if (Capacitor.isNativePlatform() && pairedLinks.length === 0) {
+          anyResult = anyResult || nativePushed || true;
+          continue;
+        }
+
+        const targetKeys = new Set<string>([this.getBucketKey()]);
+        for (const link of pairedLinks) {
+          if (link.pairId) targetKeys.add(link.pairId);
+          if (link.bucketKey) targetKeys.add(link.bucketKey);
+        }
+        const subSlug = this.detectSubAppSlugFromPath();
+        if (subSlug) {
+          targetKeys.add(this.getOrCreatePermanentPairId(subSlug));
+        }
+
+        let anyOk = nativePushed;
+        const baseUrl = this.getBridgeBaseUrl();
+        await Promise.all(
+          Array.from(targetKeys).map(async (bucketKey) => {
+            try {
+              const res = await fetch(`${baseUrl}/api/sync/state`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ key: bucketKey, entries: changed }),
+              });
+              if (res.ok) anyOk = true;
+            } catch {
+              // Non-fatal
+            }
+          })
+        );
+        anyResult = anyResult || anyOk;
+      } while (this.queuedPushAgain);
+
+      return anyResult;
+    };
+
+    this.pushInFlight = executePush().finally(() => {
+      this.pushInFlight = null;
+    });
+    return this.pushInFlight;
   }
 
   public start(): void {
