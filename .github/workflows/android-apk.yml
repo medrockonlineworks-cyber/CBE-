@@ -87,12 +87,20 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Verify preinstalled Android SDK
+      - name: Verify Android SDK 36 & accept licenses
         run: |
           SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
-          ls -la "$SDK_DIR/platforms" || true
+          mkdir -p "$SDK_DIR/licenses"
+          SDKMANAGER=$(find "$SDK_DIR/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null || true
+            if [ ! -d "$SDK_DIR/platforms/android-36" ] || [ ! -d "$SDK_DIR/build-tools/35.0.0" ]; then
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0" || true
+            fi
+          fi
+          ls -la "$SDK_DIR/platforms" "$SDK_DIR/build-tools" || true
 
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
@@ -148,7 +156,7 @@ jobs:
         run: |
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
             echo "Using persistent signing keystore from GitHub Actions Secrets."
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > /tmp/persistent-signing.keystore
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > /tmp/persistent-signing.keystore
             chmod 600 /tmp/persistent-signing.keystore
             echo "ANDROID_KEYSTORE_FILE=/tmp/persistent-signing.keystore" >> "$GITHUB_ENV"
             echo "SIGNING_MODE=persistent_secret" >> "$GITHUB_ENV"
@@ -201,7 +209,8 @@ jobs:
             -PappVersionCode="$APP_VERSION_CODE" \
             -PappVersionName="$APP_VERSION_NAME" \
             -PgithubRepo="${{ steps.version.outputs.release_repo }}" \
-            --no-daemon
+            --no-daemon \
+            --stacktrace
 
       - name: Verify APK signatures, package IDs, icons & generate SHA-256 checksums
         env:
@@ -354,6 +363,7 @@ jobs:
       - name: Publish Versioned GitHub Release (marked Latest for Auto-Updater)
         env:
           GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN || github.token }}
+          HAS_PUBLIC_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN != '' }}
           RELEASE_REPO: ${{ steps.version.outputs.release_repo }}
           EXTERNAL_RELEASE: ${{ steps.version.outputs.external_release }}
           RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
@@ -361,6 +371,11 @@ jobs:
           APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
           TARGET_SHA: ${{ github.sha }}
         run: |
+          if [ "$EXTERNAL_RELEASE" = "true" ] && [ "$HAS_PUBLIC_TOKEN" != "true" ]; then
+            echo "ERROR: PUBLIC_RELEASE_REPO is set (${RELEASE_REPO}), but PUBLIC_RELEASE_TOKEN secret is missing." >&2
+            echo "Add a Personal Access Token with contents:write access as secret PUBLIC_RELEASE_TOKEN, or remove PUBLIC_RELEASE_REPO." >&2
+            exit 1
+          fi
           ASSETS=(
             release-dist/CBE-Mobile-Banking-debug.apk
             release-dist/Messages-SMS-debug.apk
