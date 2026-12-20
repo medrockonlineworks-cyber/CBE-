@@ -141,15 +141,22 @@ export function useEthiopianNameAutocomplete({
     setHighlightedIndex(-1);
   }, [cancelPendingSearch]);
 
-  // Listen for database changes to refresh suggestions live
+  // Listen for genuine database changes to refresh suggestions live (debounced to prevent loops)
   useEffect(() => {
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
     const handleDbUpdate = () => {
-      if (isOpen) {
+      if (!isOpen) return;
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
         triggerSearch(latestQueryRef.current, true);
-      }
+      }, 150);
     };
     window.addEventListener('ethiopian_names_updated', handleDbUpdate);
-    return () => window.removeEventListener('ethiopian_names_updated', handleDbUpdate);
+    return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      window.removeEventListener('ethiopian_names_updated', handleDbUpdate);
+    };
   }, [isOpen, triggerSearch]);
 
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLInputElement> | string) => {
@@ -278,6 +285,14 @@ export function useEthiopianNameAutocomplete({
     }
   }, [isOpen, totalItemCount, highlightedIndex, getItemAtIndex, handleSelect, handleOpenDropdown, closeDropdown]);
 
+  const setIsOpenStable = useCallback((open: boolean) => {
+    if (open) {
+      setIsOpen(true);
+    } else {
+      closeDropdown();
+    }
+  }, [closeDropdown]);
+
   return {
     query,
     setQuery,
@@ -285,13 +300,7 @@ export function useEthiopianNameAutocomplete({
     fullNameSuggestions,
     isLoading,
     isOpen,
-    setIsOpen: (open: boolean) => {
-      if (open) {
-        setIsOpen(true);
-      } else {
-        closeDropdown();
-      }
-    },
+    setIsOpen: setIsOpenStable,
     highlightedIndex,
     setHighlightedIndex,
     handleInputChange,

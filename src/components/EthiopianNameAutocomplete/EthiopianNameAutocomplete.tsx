@@ -191,6 +191,9 @@ export default function EthiopianNameAutocomplete({
           required={required}
           disabled={disabled}
           autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="words"
+          data-form-type="other"
           spellCheck="false"
           className={`flex-1 min-w-0 bg-transparent py-3 text-sm font-medium outline-none ${themeStyles.input} ${inputClassName}`}
           {...rest}

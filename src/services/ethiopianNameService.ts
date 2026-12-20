@@ -23,10 +23,11 @@ class EthiopianNameService {
   private readonly CACHE_TTL_MS = 60 * 1000; // 1 minute query cache
 
   /**
-   * Internal helper: Loads names from LocalStorage or Fallback seed data
+   * Internal helper: Loads names from LocalStorage or Fallback seed data.
+   * Never dispatches live update events during read initialization to avoid infinite render/search loops.
    */
   private getLocalNames(): EthiopianName[] {
-    if (this.inMemoryCache && this.inMemoryCache.length > 0) {
+    if (this.inMemoryCache !== null) {
       return this.inMemoryCache;
     }
     const fallbackList = getInitialEthiopianNames();
@@ -34,11 +35,15 @@ class EthiopianNameService {
       const stored = localStorage.getItem(LOCAL_STORAGE_KEY);
       if (stored) {
         const parsed = JSON.parse(stored);
-        if (Array.isArray(parsed) && parsed.length > 0) {
+        if (Array.isArray(parsed)) {
+          if (fallbackList.length === 0) {
+            this.inMemoryCache = parsed;
+            return parsed;
+          }
           // Merge any fallback names not in stored list
           const existingNormMap = new Set(parsed.map((p: EthiopianName) => p.normalized_name));
           const missing = fallbackList.filter(f => !existingNormMap.has(f.normalized_name));
-          const merged = [...parsed, ...missing];
+          const merged = missing.length > 0 ? [...parsed, ...missing] : parsed;
           this.inMemoryCache = merged;
           if (missing.length > 0) {
             localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(merged));
@@ -50,21 +55,22 @@ class EthiopianNameService {
       console.warn('Error loading Ethiopian names from localStorage, using fallback dataset:', err);
     }
 
-    this.saveLocalNames(fallbackList);
-    this.inMemoryCache = fallbackList;
+    this.saveLocalNames(fallbackList, true);
     return fallbackList;
   }
 
   /**
    * Saves local names to localStorage and updates in-memory cache
    */
-  private saveLocalNames(names: EthiopianName[]): void {
+  private saveLocalNames(names: EthiopianName[], silent: boolean = false): void {
     this.inMemoryCache = names;
     try {
       localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(names));
       this.recentQueryCache.clear();
-      // Dispatch browser custom event for live component refresh
-      window.dispatchEvent(new CustomEvent('ethiopian_names_updated'));
+      if (!silent) {
+        // Dispatch browser custom event only for genuine mutations
+        window.dispatchEvent(new CustomEvent('ethiopian_names_updated'));
+      }
     } catch (err) {
       console.error('Failed to save Ethiopian names to localStorage:', err);
     }
