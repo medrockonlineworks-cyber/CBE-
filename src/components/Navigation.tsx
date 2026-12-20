@@ -39,11 +39,11 @@ export default function Navigation({
   const shouldRenderScanQr = showScanQr && isHomeActive;
 
   return (
-    <div className="w-full relative z-50 select-none shrink-0 bg-white">
+    <div className="w-full relative z-40 select-none shrink-0 bg-white">
       
       {/* 1. Floating Center "Scan QR" Pill Button (Clean clearance above bottom bar - Zero overlap to button) */}
       {shouldRenderScanQr && (
-        <div className="absolute bottom-[calc(100%+6px)] sm:bottom-[calc(100%+8px)] left-0 right-0 flex justify-center items-center pointer-events-auto select-none z-50">
+        <div className="absolute bottom-[calc(100%+6px)] sm:bottom-[calc(100%+8px)] left-0 right-0 flex justify-center items-center pointer-events-auto select-none z-40">
           <button
             id="btn-nav-scan-qr"
             type="button"

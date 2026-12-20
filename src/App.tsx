@@ -1534,7 +1534,7 @@ export default function App() {
     return (
       <div
         id="app-root-wrapper"
-        className="h-full min-h-[100dvh] h-[100dvh] w-full bg-[#121212] flex flex-col p-0 m-0 overflow-hidden"
+        className="h-full w-full bg-[#121212] flex flex-col p-0 m-0 overflow-hidden"
       />
     );
   }
@@ -1542,12 +1542,12 @@ export default function App() {
   return (
     <div 
       id="app-root-wrapper" 
-      className={`h-full min-h-[100dvh] h-[100dvh] w-full ${viewThemeConfig.rootBg} flex flex-col p-0 m-0 font-sans overflow-hidden antialiased select-none relative transition-colors duration-200`}
+      className={`h-full w-full ${viewThemeConfig.rootBg} flex flex-col p-0 m-0 font-sans overflow-hidden antialiased select-none relative transition-colors duration-200`}
     >
       
       {/* Phone Preset Switcher (desktop preview helper only — CBE app only) */}
       {!lockedSubAppView && activeView === 'main' && (
-        <div className="hidden md:flex fixed top-2 right-3 items-center z-50">
+        <div className="hidden md:flex fixed top-2 right-3 items-center z-40">
           <button
             onClick={() => {
               const newModel = isIPhone ? 'tecno' : 'iphone';
@@ -1566,7 +1566,7 @@ export default function App() {
       {/* Main Responsive Edge-to-Edge Canvas */}
       <div 
         id="app-main-canvas"
-        className={`w-full h-full min-h-[100dvh] h-[100dvh] ${viewThemeConfig.rootBg} relative flex flex-col overflow-hidden border-none shadow-none rounded-none transition-colors duration-200`}
+        className={`w-full h-full ${viewThemeConfig.rootBg} relative flex flex-col overflow-hidden border-none shadow-none rounded-none transition-colors duration-200`}
       >
         {/* Real-time Offline Warning Banner */}
         <OfflineBanner />

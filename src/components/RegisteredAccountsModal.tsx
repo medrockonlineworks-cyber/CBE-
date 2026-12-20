@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { 
   Search, 
   X, 
@@ -148,12 +149,15 @@ export const RegisteredAccountsModal: React.FC<RegisteredAccountsModalProps> = (
     onClose();
   };
 
-  if (!isOpen) return null;
+  if (!isOpen || typeof document === 'undefined') return null;
 
-  return (
-    <div className="fixed inset-0 z-[120] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-200">
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[120] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-200"
+      onClick={onClose}
+    >
       <div 
-        className="w-full max-w-lg bg-white rounded-t-[28px] sm:rounded-3xl shadow-2xl flex flex-col max-h-[90vh] sm:max-h-[85vh] overflow-hidden border border-gray-100 animate-in slide-in-from-bottom-6 duration-200"
+        className="w-full max-w-lg bg-white rounded-t-[28px] sm:rounded-3xl shadow-2xl flex flex-col max-h-[92dvh] sm:max-h-[85dvh] overflow-hidden border border-gray-100 animate-in slide-in-from-bottom-6 duration-200"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
@@ -289,47 +293,59 @@ export const RegisteredAccountsModal: React.FC<RegisteredAccountsModalProps> = (
         {/* Modal Body: Either Directory List OR Registration Form */}
         {modalView === 'register' ? (
           /* ================= ACCOUNT REGISTRATION PAGE ================= */
-          <div className="flex-1 overflow-y-auto p-5 space-y-4 bg-gray-50/60">
-            <div className="bg-purple-50 border border-purple-100 rounded-2xl p-3.5 text-xs text-purple-900">
-              <span className="font-bold">Account Registration:</span> Enter beneficiary details once. The verified name will be stored here in your Registered Directory and automatically associated with this 13-digit account.
-            </div>
-
-            {regError && (
-              <div className="bg-red-50 border border-red-200 text-red-700 text-xs p-3 rounded-xl font-semibold">
-                {regError}
-              </div>
-            )}
-
-            <form onSubmit={handleRegisterSubmit} className="space-y-3.5">
-              <div className="space-y-1">
-                <label className="text-xs font-bold text-gray-700">
-                  Full Beneficiary Name*
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. Abebe Bikila"
-                  value={regName}
-                  onChange={(e) => setRegName(e.target.value)}
-                  className="w-full bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 text-sm font-semibold text-gray-900 focus:outline-none focus:border-[#70189F]"
-                  required
-                />
+          <form onSubmit={handleRegisterSubmit} className="flex flex-col flex-1 min-h-0">
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-5 space-y-4 bg-gray-50/60">
+              <div className="bg-purple-50 border border-purple-100 rounded-2xl p-3.5 text-xs text-purple-900">
+                <span className="font-bold">Account Registration:</span> Enter beneficiary details once. The verified name will be stored here in your Registered Directory and automatically associated with this 13-digit account.
               </div>
 
-              <div className="space-y-1">
-                <label className="text-xs font-bold text-gray-700">
-                  Account Number (13 Digits)*
-                </label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={13}
-                  placeholder="e.g. 1000123456789"
-                  value={regAccount}
-                  onChange={(e) => setRegAccount(e.target.value.replace(/\D/g, '').slice(0, 13))}
-                  className="w-full bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 text-sm font-mono font-bold text-gray-900 focus:outline-none focus:border-[#70189F]"
-                  required
-                />
-              </div>
+              {regError && (
+                <div className="bg-red-50 border border-red-200 text-red-700 text-xs p-3 rounded-xl font-semibold">
+                  {regError}
+                </div>
+              )}
+
+              <div className="space-y-3.5">
+                <div className="space-y-1">
+                  <label className="text-xs font-bold text-gray-700">
+                    Full Beneficiary Name*
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Abebe Bikila"
+                    value={regName}
+                    onChange={(e) => {
+                      setRegError('');
+                      setRegName(e.target.value);
+                    }}
+                    className="w-full bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 text-sm font-semibold text-gray-900 focus:outline-none focus:border-[#70189F]"
+                    required
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-bold text-gray-700">
+                      Account Number (13 Digits)*
+                    </label>
+                    <span className={`text-[10px] font-mono font-bold ${regAccount.length === 13 ? 'text-emerald-700' : 'text-gray-400'}`}>
+                      {regAccount.length}/13 digits
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={13}
+                    placeholder="e.g. 1000123456789"
+                    value={regAccount}
+                    onChange={(e) => {
+                      setRegError('');
+                      setRegAccount(e.target.value.replace(/\D/g, '').slice(0, 13));
+                    }}
+                    className="w-full bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 text-sm font-mono font-bold text-gray-900 focus:outline-none focus:border-[#70189F]"
+                    required
+                  />
+                </div>
 
               <div className="space-y-1">
                 <label className="text-xs font-bold text-gray-700">
@@ -362,27 +378,32 @@ export const RegisteredAccountsModal: React.FC<RegisteredAccountsModalProps> = (
                 />
               </div>
 
-              <div className="pt-2 flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setModalView('directory')}
-                  className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-xl text-xs transition cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="flex-2 py-3 bg-[#70189F] hover:bg-[#58117D] active:scale-95 text-white font-extrabold rounded-xl text-xs transition cursor-pointer flex items-center justify-center gap-1.5 shadow-md"
-                >
-                  <UserPlus className="w-4 h-4" />
-                  <span>Save &amp; Select Account</span>
-                </button>
               </div>
-            </form>
-          </div>
+            </div>
+
+            <div className="px-5 py-3 pb-[max(env(safe-area-inset-bottom,0px),14px)] bg-white border-t border-gray-100 flex gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setRegError('');
+                  setModalView('directory');
+                }}
+                className="flex-1 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold rounded-xl text-xs transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="flex-[1.5] py-3 bg-[#70189F] hover:bg-[#58117D] active:scale-[0.98] text-white font-extrabold rounded-xl text-xs transition cursor-pointer flex items-center justify-center gap-1.5 shadow-md"
+              >
+                <UserPlus className="w-4 h-4" />
+                <span>Save &amp; Select Account</span>
+              </button>
+            </div>
+          </form>
         ) : (
           /* ================= DIRECTORY LIST CONTAINER ================= */
-          <div className="flex-1 overflow-y-auto p-4 space-y-2.5 bg-gray-50/60 divide-y divide-gray-100">
+          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-2.5 bg-gray-50/60 divide-y divide-gray-100">
             {filteredAccounts.length > 0 ? (
               filteredAccounts.map((account, index) => {
                 const safeAccName = String(account?.accountName || account?.accountNumber || 'Customer');
@@ -510,7 +531,7 @@ export const RegisteredAccountsModal: React.FC<RegisteredAccountsModalProps> = (
         )}
 
         {/* Modal Footer */}
-        <div className="px-5 py-3 bg-gray-50 border-t border-gray-100 flex items-center justify-between text-xs text-gray-500">
+        <div className="px-5 py-3 pb-[max(env(safe-area-inset-bottom,0px),12px)] bg-gray-50 border-t border-gray-100 flex items-center justify-between text-xs text-gray-500 shrink-0">
           <span className="flex items-center gap-1.5">
             <ShieldCheck className="w-4 h-4 text-emerald-600 flex-shrink-0" />
             <span>Commercial Bank of Ethiopia Verified Directory</span>
@@ -520,7 +541,8 @@ export const RegisteredAccountsModal: React.FC<RegisteredAccountsModalProps> = (
           </span>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };
 

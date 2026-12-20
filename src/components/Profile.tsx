@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { UserProfile } from '../types';
 import { LocalDb, DEFAULT_CBE_LOGO, previewCbeTxId, sanitizeStartingTxPrefix, getDefaultStartingTxPrefix } from '../lib/mockData';
 import { SmsService } from '../services/smsService';
@@ -196,6 +197,8 @@ export default function Profile({
   const [newAccEmail, setNewAccEmail] = useState('');
   const [newAccType, setNewAccType] = useState<'savings' | 'checking' | 'wadiah' | 'cbe_birr'>('savings');
   const [newAccInitialBalance, setNewAccInitialBalance] = useState('25000.00');
+  const [editFormError, setEditFormError] = useState('');
+  const [regFormError, setRegFormError] = useState('');
 
   // Fast memoized registered users list for instant switching
   const allRegisteredUsers = useMemo(() => {
@@ -355,29 +358,31 @@ export default function Profile({
     setEditPhone(currentUser.phone);
     setEditEmail(currentUser.email);
     setEditAccountType(currentUser.accountType || 'savings');
+    setEditFormError('');
     setShowEditProfileModal(true);
   };
 
   const handleSaveProfile = (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
+    setEditFormError('');
     setSuccessMsg('');
 
     try {
       const trimmedName = editName.trim();
       if (!trimmedName) {
-        setErrorMsg('Full Name cannot be empty.');
+        setEditFormError('Full Name cannot be empty.');
         return;
       }
       const cleanEditAcc = editAccount.replace(/\D/g, '');
       if (cleanEditAcc.length !== 13) {
-        setErrorMsg(`Bank account number must be exactly 13 digits (currently ${cleanEditAcc.length} digits). CBE account numbers cannot be less than or greater than 13 digits.`);
+        setEditFormError(`Bank account number must be exactly 13 digits (currently ${cleanEditAcc.length} digits).`);
         return;
       }
 
       const parsedBal = parseFloat(String(editBalance || '0').replace(/,/g, ''));
       if (isNaN(parsedBal) || parsedBal < 0) {
-        setErrorMsg('Please enter a valid non-negative account balance.');
+        setEditFormError('Please enter a valid non-negative account balance.');
         return;
       }
 
@@ -394,6 +399,7 @@ export default function Profile({
       if (updated) {
         onUpdateUser(updated);
         setSuccessMsg('Account details and balance updated successfully!');
+        setEditFormError('');
         setShowEditProfileModal(false);
         setTimeout(() => setSuccessMsg(''), 4000);
 
@@ -405,11 +411,11 @@ export default function Profile({
           } catch {}
         }, 0);
       } else {
-        setErrorMsg('Failed to update user profile.');
+        setEditFormError('Failed to update user profile.');
       }
     } catch (err) {
       console.error('[Profile] Error updating profile:', err);
-      setErrorMsg('Unable to save account changes. Please try again.');
+      setEditFormError('Unable to save account changes. Please try again.');
     }
   };
 
@@ -449,16 +455,17 @@ export default function Profile({
   const handleRegisterNewAccount = (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
+    setRegFormError('');
 
     try {
       const trimmedName = newAccName.trim();
       if (!trimmedName) {
-        setErrorMsg('Account holder name is required.');
+        setRegFormError('Account holder name is required.');
         return;
       }
       const cleanNewAcc = newAccNumber.replace(/\D/g, '');
       if (cleanNewAcc.length !== 13) {
-        setErrorMsg(`Account number must be exactly 13 digits (entered ${cleanNewAcc.length} digits).`);
+        setRegFormError(`Account number must be exactly 13 digits (entered ${cleanNewAcc.length} digits).`);
         return;
       }
 
@@ -541,7 +548,7 @@ export default function Profile({
       });
 
       if (!activeNewUser) {
-        setErrorMsg('Unable to register account. Please try again.');
+        setRegFormError('Unable to register account. Please try again.');
         return;
       }
 
@@ -550,6 +557,10 @@ export default function Profile({
         localStorage.setItem('tana_active_user_id', finalUser.id);
       } catch {}
       onUpdateUser(finalUser);
+      setRegFormError('');
+      setNewAccName('');
+      setNewAccPhone('+2519');
+      setNewAccInitialBalance('25000.00');
       setShowNewAccountForm(false);
       setShowAccountsModal(false);
       setSuccessMsg(`New account for "${finalUser.name}" (A/C: ${finalUser.accountNumber}) created and activated!`);
@@ -567,7 +578,7 @@ export default function Profile({
       }, 0);
     } catch (err) {
       console.error('[Profile] Error registering new account:', err);
-      setErrorMsg('Failed to register new account. Please check your details and try again.');
+      setRegFormError('Failed to register new account. Please check your details and try again.');
     }
   };
 
@@ -2291,13 +2302,13 @@ export default function Profile({
       )}
 
       {/* ================= CBE SETTINGS INTERACTIVE PREFERENCE SHEETS ================= */}
-      {activePreferenceSheet && (
+      {activePreferenceSheet && typeof document !== 'undefined' && createPortal(
         <div
-          className="fixed inset-0 bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 z-50 animate-in fade-in duration-150"
+          className="fixed inset-0 bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 z-[120] animate-in fade-in duration-150"
           onClick={() => setActivePreferenceSheet(null)}
         >
           <div
-            className="bg-white rounded-t-[26px] sm:rounded-3xl p-5 pb-8 sm:pb-6 max-w-md w-full shadow-2xl border border-gray-100 max-h-[85vh] overflow-y-auto relative animate-in slide-in-from-bottom-4 duration-200"
+            className="bg-white rounded-t-[26px] sm:rounded-3xl p-5 pb-[max(env(safe-area-inset-bottom,0px),24px)] sm:pb-6 max-w-md w-full shadow-2xl border border-gray-100 max-h-[90dvh] overflow-y-auto overscroll-contain relative animate-in slide-in-from-bottom-4 duration-200"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="w-10 h-1 bg-gray-200 rounded-full mx-auto mb-4 sm:hidden" />
@@ -2694,13 +2705,20 @@ export default function Profile({
               </div>
             )}
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* ================= TERMS & PRIVACY POPUP MODAL ================= */}
-      {showTerms && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-in fade-in duration-200">
-          <div className="bg-white rounded-3xl p-6 max-w-sm w-full shadow-2xl border border-gray-100 max-h-[80vh] overflow-y-auto relative animate-in zoom-in-95 duration-200">
+      {showTerms && typeof document !== 'undefined' && createPortal(
+        <div
+          className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 z-[120] animate-in fade-in duration-200"
+          onClick={() => setShowTerms(false)}
+        >
+          <div
+            className="bg-white rounded-3xl p-6 max-w-sm w-full shadow-2xl border border-gray-100 max-h-[85dvh] overflow-y-auto overscroll-contain relative animate-in zoom-in-95 duration-200"
+            onClick={(e) => e.stopPropagation()}
+          >
             <h3 className="text-lg font-black text-[#70189F] mb-3 flex items-center gap-2">
               <FileText className="w-5 h-5 text-[#70189F]" />
               <span>{legalModalMode === 'privacy' ? 'Privacy Policy' : 'Terms and Tarrifs'}</span>
@@ -2726,45 +2744,74 @@ export default function Profile({
               I Accept &amp; Understand
             </button>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* ================= EDIT PROFILE & ACCOUNT NUMBER MODAL ================= */}
-      {showEditProfileModal && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-in fade-in duration-200">
-          <div className="bg-white rounded-3xl p-6 max-w-sm w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-gray-100 relative animate-in zoom-in-95 duration-200">
-            <div className="flex items-center justify-between pb-3 border-b border-gray-100">
-              <div className="flex items-center gap-2">
-                <div className="p-2 bg-purple-50 text-[#70189F] rounded-xl">
-                  <Edit3 className="w-5 h-5" />
+      {showEditProfileModal && typeof document !== 'undefined' && createPortal(
+        <div
+          className="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 z-[120] animate-in fade-in duration-150"
+          onClick={() => {
+            setEditFormError('');
+            setShowEditProfileModal(false);
+          }}
+        >
+          <div
+            className="bg-white rounded-t-[28px] sm:rounded-3xl max-w-md w-full max-h-[92dvh] sm:max-h-[88dvh] flex flex-col overflow-hidden shadow-2xl border border-gray-100 relative animate-in slide-in-from-bottom-4 duration-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 pt-3 pb-3 border-b border-gray-100 shrink-0 bg-white">
+              <div className="w-10 h-1 bg-gray-200 rounded-full mx-auto mb-3 sm:hidden" />
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="p-2 bg-purple-50 text-[#70189F] rounded-xl shrink-0">
+                    <Edit3 className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-base font-extrabold text-gray-900 truncate">Edit Name &amp; Account</h3>
+                    <p className="text-[11px] text-gray-500 truncate">Update account holder, balance &amp; CBE number</p>
+                  </div>
                 </div>
-                <div>
-                  <h3 className="text-base font-extrabold text-gray-900">Edit Name &amp; Account</h3>
-                  <p className="text-[11px] text-gray-500">Update account holder, balance &amp; CBE number</p>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditFormError('');
+                    setShowEditProfileModal(false);
+                  }}
+                  className="p-1.5 rounded-full hover:bg-gray-100 text-gray-400 hover:text-gray-700 transition cursor-pointer shrink-0"
+                  aria-label="Close"
+                >
+                  <X className="w-5 h-5" />
+                </button>
               </div>
-              <button
-                onClick={() => setShowEditProfileModal(false)}
-                className="p-1.5 rounded-full hover:bg-gray-100 text-gray-400 hover:text-gray-700 transition"
-              >
-                <X className="w-5 h-5" />
-              </button>
             </div>
 
-            <form onSubmit={handleSaveProfile} className="mt-4 space-y-4">
-              {/* Full Name input with Ethiopian Name Autocomplete */}
-              <div className="space-y-1">
-                <EthiopianNameAutocomplete
-                  id="input-edit-name"
-                  label="Account Holder Name"
-                  placeholder="e.g. Abebe, Selamawit, Dawit..."
-                  value={editName}
-                  onChange={setEditName}
-                  required
-                  theme="cbe"
-                  helperText="Supports Ethiopian names with intelligent auto-suggestion & manual entry"
-                />
-              </div>
+            <form onSubmit={handleSaveProfile} className="flex flex-col flex-1 min-h-0">
+              <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-5 py-4 space-y-4">
+                {editFormError && (
+                  <div className="bg-red-50 border border-red-200 text-red-700 text-xs py-2.5 px-3 rounded-xl flex items-center gap-2 font-semibold">
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                    <span>{editFormError}</span>
+                  </div>
+                )}
+
+                {/* Full Name input with Ethiopian Name Autocomplete */}
+                <div className="space-y-1">
+                  <EthiopianNameAutocomplete
+                    id="input-edit-name"
+                    label="Account Holder Name"
+                    placeholder="e.g. Abebe, Selamawit, Dawit..."
+                    value={editName}
+                    onChange={(val) => {
+                      setEditFormError('');
+                      setEditName(val);
+                    }}
+                    required
+                    theme="cbe"
+                    helperText="Supports Ethiopian names with suggestions or manual entry"
+                  />
+                </div>
 
               {/* Account Number input with Generate button */}
               <div className="space-y-1">
@@ -2784,14 +2831,21 @@ export default function Profile({
                   <input
                     id="input-edit-account"
                     type="text"
+                    inputMode="numeric"
+                    maxLength={13}
                     value={editAccount}
-                    onChange={(e) => setEditAccount(e.target.value.replace(/\s+/g, ''))}
+                    onChange={(e) => {
+                      setEditFormError('');
+                      setEditAccount(e.target.value.replace(/\D/g, '').slice(0, 13));
+                    }}
                     placeholder="1000..."
-                    className="w-full bg-gray-50 border border-gray-200 focus:border-[#70189F] focus:bg-white rounded-xl py-2.5 pl-10 pr-3 text-xs font-mono font-bold text-gray-900 focus:outline-none transition tracking-wide"
+                    className="w-full bg-gray-50 border border-gray-200 focus:border-[#70189F] focus:bg-white rounded-xl py-2.5 pl-10 pr-3 text-sm font-mono font-bold text-gray-900 focus:outline-none transition tracking-wide"
                     required
                   />
                 </div>
-                <p className="text-[10px] text-gray-400">Standard CBE format starts with 1000 (13 digits)</p>
+                <p className={`text-[10px] font-mono ${editAccount.replace(/\D/g, '').length === 13 ? 'text-emerald-700 font-bold' : 'text-gray-400'}`}>
+                  Standard CBE format starts with 1000 ({editAccount.replace(/\D/g, '').length}/13 digits)
+                </p>
               </div>
 
               {/* Account Type Selector */}
@@ -2858,18 +2912,23 @@ export default function Profile({
                 </div>
               </div>
 
-              <div className="pt-2 flex gap-2">
+              </div>
+
+              <div className="px-5 py-3 pb-[max(env(safe-area-inset-bottom,0px),14px)] bg-white border-t border-gray-100 flex gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setShowEditProfileModal(false)}
-                  className="flex-1 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold py-2.5 rounded-xl text-xs transition"
+                  onClick={() => {
+                    setEditFormError('');
+                    setShowEditProfileModal(false);
+                  }}
+                  className="flex-1 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold py-3 rounded-xl text-xs transition cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   id="btn-save-profile-modal"
                   type="submit"
-                  className="flex-1 bg-[#70189F] hover:bg-[#7e1c97] text-white font-extrabold py-2.5 rounded-xl text-xs transition flex items-center justify-center gap-1.5 shadow-md"
+                  className="flex-[1.4] bg-[#70189F] hover:bg-[#7e1c97] active:scale-[0.98] text-white font-extrabold py-3 rounded-xl text-xs transition flex items-center justify-center gap-1.5 shadow-md cursor-pointer"
                 >
                   <Save className="w-3.5 h-3.5" />
                   <span>Save Changes</span>
@@ -2877,43 +2936,60 @@ export default function Profile({
               </div>
             </form>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* ================= MULTI-ACCOUNT SWITCHER & NEW ACCOUNT REGISTRATION MODAL ================= */}
-      {showAccountsModal && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 z-50 animate-in fade-in duration-200">
-          <div className="bg-white rounded-3xl p-6 max-w-sm w-full shadow-2xl border border-gray-100 max-h-[85vh] overflow-y-auto relative animate-in zoom-in-95 duration-200">
-            
-            <div className="flex items-center justify-between pb-3 border-b border-gray-100 sticky top-0 bg-white z-10">
-              <div className="flex items-center gap-2">
-                <div className="p-2 bg-amber-100 text-purple-950 rounded-xl">
-                  <Users className="w-5 h-5" />
+      {showAccountsModal && typeof document !== 'undefined' && createPortal(
+        <div
+          className="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 z-[120] animate-in fade-in duration-150"
+          onClick={() => {
+            setRegFormError('');
+            setShowAccountsModal(false);
+            setShowNewAccountForm(false);
+          }}
+        >
+          <div
+            className="bg-white rounded-t-[28px] sm:rounded-3xl max-w-md w-full shadow-2xl border border-gray-100 max-h-[92dvh] sm:max-h-[88dvh] flex flex-col overflow-hidden relative animate-in slide-in-from-bottom-4 duration-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 pt-3 pb-3 border-b border-gray-100 shrink-0 bg-white">
+              <div className="w-10 h-1 bg-gray-200 rounded-full mx-auto mb-3 sm:hidden" />
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="p-2 bg-amber-100 text-purple-950 rounded-xl shrink-0">
+                    <Users className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-base font-extrabold text-gray-900 truncate">
+                      {showNewAccountForm ? 'Register New Account' : 'All Registered Accounts'}
+                    </h3>
+                    <p className="text-[11px] text-gray-500 truncate">
+                      {showNewAccountForm ? 'Create a profile with custom name & A/C' : 'Switch active user or register a new one'}
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <h3 className="text-base font-extrabold text-gray-900">
-                    {showNewAccountForm ? 'Register New Account' : 'All Registered Accounts'}
-                  </h3>
-                  <p className="text-[11px] text-gray-500">
-                    {showNewAccountForm ? 'Create a profile with custom name & A/C' : 'Switch active user or register a new one'}
-                  </p>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRegFormError('');
+                    setShowAccountsModal(false);
+                    setShowNewAccountForm(false);
+                  }}
+                  className="p-1.5 rounded-full hover:bg-gray-100 text-gray-400 hover:text-gray-700 transition cursor-pointer shrink-0"
+                  aria-label="Close"
+                >
+                  <X className="w-5 h-5" />
+                </button>
               </div>
-              <button
-                onClick={() => {
-                  setShowAccountsModal(false);
-                  setShowNewAccountForm(false);
-                }}
-                className="p-1.5 rounded-full hover:bg-gray-100 text-gray-400 hover:text-gray-700 transition"
-              >
-                <X className="w-5 h-5" />
-              </button>
             </div>
 
             {/* View 1: List Accounts */}
             {!showNewAccountForm && (
-              <div className="mt-3 space-y-2.5">
-                <div className="relative">
+              <div className="flex flex-col flex-1 min-h-0">
+                <div className="px-5 pt-3 pb-2 shrink-0">
+                  <div className="relative">
                   <input
                     type="text"
                     value={accountsSearchTerm}
@@ -2930,9 +3006,10 @@ export default function Profile({
                       <X className="w-3.5 h-3.5" />
                     </button>
                   )}
+                  </div>
                 </div>
 
-                <div className="space-y-2 max-h-[42vh] overflow-y-auto pr-1">
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-5 py-2 space-y-2">
                   {allRegisteredUsers
                     .filter((u) => {
                       if (!u) return false;
@@ -2995,16 +3072,17 @@ export default function Profile({
                   })}
                 </div>
 
-                <div className="pt-2 border-t border-gray-100">
+                <div className="px-5 py-3 pb-[max(env(safe-area-inset-bottom,0px),14px)] border-t border-gray-100 bg-white shrink-0">
                   <button
                     id="btn-show-new-acc-form"
                     type="button"
                     onClick={() => {
+                      setRegFormError('');
                       setNewAccName('');
                       setNewAccNumber(generateRandomCbeAccount());
                       setShowNewAccountForm(true);
                     }}
-                    className="w-full bg-gradient-to-r from-amber-400 to-amber-300 hover:brightness-105 text-purple-950 font-extrabold py-3 rounded-2xl text-xs transition flex items-center justify-center gap-1.5 shadow-md cursor-pointer"
+                    className="w-full bg-gradient-to-r from-amber-400 to-amber-300 hover:brightness-105 active:scale-[0.98] text-purple-950 font-extrabold py-3 rounded-2xl text-xs transition flex items-center justify-center gap-1.5 shadow-md cursor-pointer"
                   >
                     <UserPlus className="w-4 h-4" />
                     <span>+ Register Different Account / Name</span>
@@ -3015,95 +3093,127 @@ export default function Profile({
 
             {/* View 2: Register New Account Form */}
             {showNewAccountForm && (
-              <form onSubmit={handleRegisterNewAccount} className="mt-4 space-y-3.5">
-                <div className="space-y-1">
-                  <EthiopianNameAutocomplete
-                    id="input-new-acc-name"
-                    label="Account Holder Name"
-                    placeholder="e.g. Almaz Ayana, Abebe Bikila..."
-                    value={newAccName}
-                    onChange={setNewAccName}
-                    required
-                    theme="cbe"
-                    helperText="Select from Ethiopian names or manually enter custom name"
-                  />
-                </div>
+              <form onSubmit={handleRegisterNewAccount} className="flex flex-col flex-1 min-h-0">
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-5 py-4 space-y-4">
+                  {regFormError && (
+                    <div className="bg-red-50 border border-red-200 text-red-700 text-xs py-2.5 px-3 rounded-xl flex items-center gap-2 font-semibold">
+                      <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                      <span>{regFormError}</span>
+                    </div>
+                  )}
 
-                <div className="space-y-1">
-                  <div className="flex justify-between items-center">
-                    <label className="text-xs font-bold text-gray-700">Account Number</label>
-                    <button
-                      type="button"
-                      onClick={() => setNewAccNumber(generateRandomCbeAccount())}
-                      className="text-[11px] text-[#70189F] hover:text-[#7e1c97] font-extrabold flex items-center gap-1 cursor-pointer"
-                    >
-                      <Shuffle className="w-3 h-3" />
-                      <span>Randomize</span>
-                    </button>
-                  </div>
-                  <div className="relative">
-                    <CreditCard className="absolute left-3.5 top-3 w-4 h-4 text-amber-600" />
-                    <input
-                      id="input-new-acc-number"
-                      type="text"
-                      placeholder="1000..."
-                      value={newAccNumber}
-                      onChange={(e) => setNewAccNumber(e.target.value.replace(/\s+/g, ''))}
-                      className="w-full bg-gray-50 border border-gray-200 focus:border-[#70189F] focus:bg-white rounded-xl py-2.5 pl-10 pr-3 text-xs font-mono font-bold text-gray-900 focus:outline-none transition"
+                  <div className="space-y-1">
+                    <EthiopianNameAutocomplete
+                      id="input-new-acc-name"
+                      label="Account Holder Name"
+                      placeholder="e.g. Almaz Ayana, Abebe Bikila..."
+                      value={newAccName}
+                      onChange={(val) => {
+                        setRegFormError('');
+                        setNewAccName(val);
+                      }}
                       required
+                      theme="cbe"
+                      helperText="Select from Ethiopian names or type any custom name"
                     />
                   </div>
-                </div>
 
-                <div className="space-y-1">
-                  <label className="text-xs font-bold text-gray-700">Account Type</label>
-                  <select
-                    value={newAccType}
-                    onChange={(e) => setNewAccType(e.target.value as any)}
-                    className="w-full bg-gray-50 border border-gray-200 focus:border-[#70189F] focus:bg-white rounded-xl py-2.5 px-3 text-xs font-semibold text-gray-900 focus:outline-none transition"
-                  >
-                    <option value="savings">CBE Regular Savings</option>
-                    <option value="wadiah">CBE Noor (Wadiah / Non-Interest)</option>
-                    <option value="checking">Checking Current Account</option>
-                    <option value="cbe_birr">CBE Birr Digital Wallet</option>
-                  </select>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
                   <div className="space-y-1">
-                    <label className="text-[10px] font-bold text-gray-500">Phone</label>
-                    <input
-                      type="tel"
-                      value={newAccPhone}
-                      onChange={(e) => setNewAccPhone(e.target.value)}
-                      placeholder="+2519..."
-                      className="w-full bg-gray-50 border border-gray-200 rounded-xl py-2 px-2.5 text-[11px] font-mono text-gray-800 focus:outline-none"
-                    />
+                    <div className="flex justify-between items-center gap-2">
+                      <label htmlFor="input-new-acc-number" className="text-xs font-bold text-gray-700">
+                        Account Number
+                      </label>
+                      <div className="flex items-center gap-2.5">
+                        <span className={`text-[10px] font-mono font-bold ${newAccNumber.replace(/\D/g, '').length === 13 ? 'text-emerald-700' : 'text-gray-400'}`}>
+                          {newAccNumber.replace(/\D/g, '').length}/13 digits
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRegFormError('');
+                            setNewAccNumber(generateRandomCbeAccount());
+                          }}
+                          className="text-[11px] text-[#70189F] hover:text-[#7e1c97] font-extrabold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Shuffle className="w-3 h-3" />
+                          <span>Randomize</span>
+                        </button>
+                      </div>
+                    </div>
+                    <div className="relative">
+                      <CreditCard className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-amber-600 pointer-events-none" />
+                      <input
+                        id="input-new-acc-number"
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={13}
+                        placeholder="1000..."
+                        value={newAccNumber}
+                        onChange={(e) => {
+                          setRegFormError('');
+                          setNewAccNumber(e.target.value.replace(/\D/g, '').slice(0, 13));
+                        }}
+                        className="w-full bg-gray-50 border border-gray-200 focus:border-[#70189F] focus:bg-white rounded-xl py-2.5 pl-10 pr-3 text-sm font-mono font-bold text-gray-900 focus:outline-none transition tracking-wide"
+                        required
+                      />
+                    </div>
                   </div>
+
                   <div className="space-y-1">
-                    <label className="text-[10px] font-bold text-gray-500">Starting Balance</label>
-                    <input
-                      type="number"
-                      value={newAccInitialBalance}
-                      onChange={(e) => setNewAccInitialBalance(e.target.value)}
-                      placeholder="25000.00"
-                      className="w-full bg-gray-50 border border-gray-200 rounded-xl py-2 px-2.5 text-[11px] font-mono text-gray-800 focus:outline-none"
-                    />
+                    <label className="text-xs font-bold text-gray-700">Account Type</label>
+                    <select
+                      value={newAccType}
+                      onChange={(e) => setNewAccType(e.target.value as any)}
+                      className="w-full bg-gray-50 border border-gray-200 focus:border-[#70189F] focus:bg-white rounded-xl py-2.5 px-3 text-sm font-semibold text-gray-900 focus:outline-none transition"
+                    >
+                      <option value="savings">CBE Regular Savings</option>
+                      <option value="wadiah">CBE Noor (Wadiah / Non-Interest)</option>
+                      <option value="checking">Checking Current Account</option>
+                      <option value="cbe_birr">CBE Birr Digital Wallet</option>
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-bold text-gray-600">Phone</label>
+                      <input
+                        type="tel"
+                        value={newAccPhone}
+                        onChange={(e) => setNewAccPhone(e.target.value)}
+                        placeholder="+2519..."
+                        className="w-full bg-gray-50 border border-gray-200 focus:border-[#70189F] focus:bg-white rounded-xl py-2.5 px-3 text-xs font-mono text-gray-800 focus:outline-none transition"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-bold text-gray-600">Starting Balance</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={newAccInitialBalance}
+                        onChange={(e) => setNewAccInitialBalance(e.target.value)}
+                        placeholder="25000.00"
+                        className="w-full bg-gray-50 border border-gray-200 focus:border-[#70189F] focus:bg-white rounded-xl py-2.5 px-3 text-xs font-mono text-gray-800 focus:outline-none transition"
+                      />
+                    </div>
                   </div>
                 </div>
 
-                <div className="pt-2 flex gap-2">
+                <div className="px-5 py-3 pb-[max(env(safe-area-inset-bottom,0px),14px)] bg-white border-t border-gray-100 flex gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setShowNewAccountForm(false)}
-                    className="flex-1 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold py-2.5 rounded-xl text-xs transition"
+                    onClick={() => {
+                      setRegFormError('');
+                      setShowNewAccountForm(false);
+                    }}
+                    className="flex-1 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold py-3 rounded-xl text-xs transition cursor-pointer"
                   >
                     Back to Accounts
                   </button>
                   <button
                     id="btn-create-account-submit"
                     type="submit"
-                    className="flex-1 bg-[#70189F] hover:bg-[#7e1c97] text-white font-extrabold py-2.5 rounded-xl text-xs transition flex items-center justify-center gap-1.5 shadow-md"
+                    className="flex-[1.4] bg-[#70189F] hover:bg-[#7e1c97] active:scale-[0.98] text-white font-extrabold py-3 rounded-xl text-xs transition flex items-center justify-center gap-1.5 shadow-md cursor-pointer"
                   >
                     <UserPlus className="w-3.5 h-3.5" />
                     <span>Create &amp; Activate</span>
@@ -3113,7 +3223,8 @@ export default function Profile({
             )}
 
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* Bank Logo Modal */}
@@ -3125,9 +3236,18 @@ export default function Profile({
       />
 
       {/* Security Settings Re-Authentication Modal */}
-      {showSecurityAuthGate && (
-        <div className="fixed inset-0 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in duration-150">
-          <div className="bg-white rounded-3xl p-6 max-w-sm w-full shadow-2xl border border-gray-100 relative space-y-4">
+      {showSecurityAuthGate && typeof document !== 'undefined' && createPortal(
+        <div
+          className="fixed inset-0 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4 z-[120] animate-in fade-in duration-150"
+          onClick={() => {
+            setShowSecurityAuthGate(false);
+            setPendingSecurityAction(null);
+          }}
+        >
+          <div
+            className="bg-white rounded-3xl p-6 max-w-sm w-full shadow-2xl border border-gray-100 relative space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
             <button
               type="button"
               onClick={() => {
@@ -3237,7 +3357,8 @@ export default function Profile({
               )}
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
     </div>

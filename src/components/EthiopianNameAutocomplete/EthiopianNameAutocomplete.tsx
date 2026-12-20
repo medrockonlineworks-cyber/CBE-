@@ -23,7 +23,7 @@ export default function EthiopianNameAutocomplete({
   disabled = false,
   genderFilter,
   maxSuggestions = 8,
-  debounceMs = 250,
+  debounceMs = 60,
   className = '',
   inputClassName = '',
   dropdownClassName = '',
@@ -122,7 +122,8 @@ export default function EthiopianNameAutocomplete({
   const getThemeStyles = () => {
     if (theme === 'dark') {
       return {
-        input: 'bg-slate-900 border-slate-700 text-white placeholder-slate-500 focus:border-amber-400 focus:ring-1 focus:ring-amber-400/50',
+        inputBox: 'bg-slate-900 border-slate-700 focus-within:border-amber-400 focus-within:ring-1 focus-within:ring-amber-400/50',
+        input: 'text-white placeholder-slate-500',
         dropdown: 'bg-slate-900 border-slate-700 shadow-2xl text-slate-200',
         itemHover: 'hover:bg-slate-800 focus:bg-slate-800',
         itemActive: 'bg-amber-400/10 text-amber-300 border-l-2 border-amber-400',
@@ -132,8 +133,9 @@ export default function EthiopianNameAutocomplete({
     }
     // Default CBE Gold & White Theme
     return {
-      input: 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400 focus:bg-white focus:border-[#7b1fa2] focus:ring-2 focus:ring-[#7b1fa2]/15',
-      dropdown: 'bg-white border-slate-200 shadow-2xl text-slate-800',
+      inputBox: 'bg-slate-50 border-slate-200 focus-within:bg-white focus-within:border-[#7b1fa2] focus-within:ring-2 focus-within:ring-[#7b1fa2]/15',
+      input: 'text-slate-900 placeholder-slate-400',
+      dropdown: 'bg-white border-slate-200 shadow-xl text-slate-800',
       itemHover: 'hover:bg-purple-50/80',
       itemActive: 'bg-purple-50 text-[#7b1fa2] border-l-2 border-[#7b1fa2] font-semibold',
       label: 'text-slate-700 font-bold',
@@ -146,28 +148,26 @@ export default function EthiopianNameAutocomplete({
   return (
     <div id={`${id}-wrapper`} ref={containerRef} className={`relative w-full ${className}`}>
       {label && (
-        <div className="flex items-center justify-between mb-1.5">
-          <label htmlFor={id} className={`block text-xs uppercase tracking-wider ${themeStyles.label}`}>
+        <div className="flex items-center justify-between gap-2 mb-1.5">
+          <label htmlFor={id} className={`text-xs uppercase tracking-wider truncate ${themeStyles.label}`}>
             {label} {required && <span className="text-rose-500 font-bold">*</span>}
           </label>
-          <span className="text-[10px] font-mono text-purple-700/80 bg-purple-50 px-2 py-0.5 rounded-full border border-purple-100 flex items-center gap-1 font-semibold">
-            <Sparkles className="w-2.5 h-2.5 text-[#dfa04c]" />
-            Ethiopian Name Suggestion
+          <span className="text-[10px] text-purple-700 bg-purple-50 px-2 py-0.5 rounded-full border border-purple-100 inline-flex items-center gap-1 font-semibold whitespace-nowrap shrink-0">
+            <Sparkles className="w-2.5 h-2.5 text-[#dfa04c] shrink-0" />
+            <span>Suggestions</span>
           </span>
         </div>
       )}
 
-      {/* Input container */}
-      <div className="relative flex items-center">
-        {leftIcon ? (
-          <div className="absolute left-3.5 flex items-center pointer-events-none text-slate-400">
-            {leftIcon}
-          </div>
-        ) : (
-          <div className="absolute left-3.5 flex items-center pointer-events-none text-purple-700/60">
-            <User className="w-4 h-4" />
-          </div>
-        )}
+      {/* Flex input container guarantees zero text clipping or overlap with icons */}
+      <div
+        className={`flex items-center gap-2 w-full rounded-xl border px-3 transition duration-150 ${themeStyles.inputBox} ${
+          error ? 'border-rose-400 focus-within:border-rose-500 focus-within:ring-rose-200' : ''
+        }`}
+      >
+        <div className="flex items-center shrink-0 pointer-events-none text-purple-700/70">
+          {leftIcon ? leftIcon : <User className="w-4 h-4" />}
+        </div>
 
         <input
           ref={inputRef}
@@ -192,16 +192,14 @@ export default function EthiopianNameAutocomplete({
           disabled={disabled}
           autoComplete="off"
           spellCheck="false"
-          className={`w-full py-3.5 pl-10 pr-12 rounded-xl border text-sm font-medium transition duration-150 outline-none ${themeStyles.input} ${
-            error ? 'border-rose-400 focus:border-rose-500 ring-rose-200' : ''
-          } ${inputClassName}`}
+          className={`flex-1 min-w-0 bg-transparent py-3 text-sm font-medium outline-none ${themeStyles.input} ${inputClassName}`}
           {...rest}
         />
 
         {/* Right side controls (Spinner, Clear, Dropdown indicator) */}
-        <div className="absolute right-3 flex items-center gap-1.5">
+        <div className="flex items-center gap-0.5 shrink-0">
           {isLoading && (
-            <Loader2 className="w-4 h-4 text-purple-600 animate-spin" />
+            <Loader2 className="w-3.5 h-3.5 text-purple-600 animate-spin mr-0.5" />
           )}
 
           {query && !disabled && (
@@ -224,10 +222,10 @@ export default function EthiopianNameAutocomplete({
               if (!disabled) {
                 if (!isOpen) {
                   handleOpenDropdown();
+                  inputRef.current?.focus();
                 } else {
                   setIsOpen(false);
                 }
-                inputRef.current?.focus();
               }
             }}
             tabIndex={-1}
@@ -249,29 +247,33 @@ export default function EthiopianNameAutocomplete({
         <p className={`mt-1 text-xs ${themeStyles.helper}`}>{helperText}</p>
       ) : null}
 
-      {/* Autocomplete Dropdown List */}
+      {/* Autocomplete Dropdown List (kept compact & non-trapping inside mobile modals) */}
       {isOpen && (
         <div
           id={listboxId}
           role="listbox"
-          className={`absolute left-0 right-0 top-full mt-1.5 max-h-72 overflow-y-auto rounded-2xl border z-[999] py-1.5 animate-in fade-in zoom-in-95 duration-150 divide-y divide-slate-100/50 shadow-2xl ${themeStyles.dropdown} ${dropdownClassName}`}
+          className={`mt-1.5 max-h-48 overflow-y-auto overscroll-contain rounded-2xl border py-1 divide-y divide-slate-100/70 ${themeStyles.dropdown} ${dropdownClassName}`}
         >
           {/* Header info banner */}
-          <div className="px-3.5 py-1.5 text-[11px] font-medium flex items-center justify-between text-slate-400 border-b border-slate-100">
-            <span>
-              {searchTerm ? `Suggestions for "${searchTerm}"` : 'Ethiopian Names & Full 3-Part Names'}
+          <div className="px-3 py-1.5 text-[11px] font-medium flex items-center justify-between gap-2 text-slate-500 border-b border-slate-100 sticky top-0 bg-white z-10">
+            <span className="truncate">
+              {searchTerm ? `Matches for "${searchTerm}"` : 'Quick Name Suggestions'}
             </span>
-            <span className="text-[10px] text-slate-400 font-mono">
-              {(fullNameSuggestions?.length || 0) + suggestions.length} suggestions
-            </span>
+            <button
+              type="button"
+              onClick={() => setIsOpen(false)}
+              className="text-[10px] font-bold text-[#7b1fa2] hover:text-purple-900 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Hide
+            </button>
           </div>
 
           {/* Full Name Suggestions (First + Father + Grandfather e.g. Leykun Jemaneh Ylma) */}
           {fullNameSuggestions && fullNameSuggestions.length > 0 && (
             <div className="bg-purple-50/40 border-b border-purple-100/60 pb-1">
-              <div className="px-3.5 pt-2 pb-1 flex items-center gap-1 text-[10px] font-bold text-purple-800 uppercase tracking-wider">
-                <Sparkles className="w-3 h-3 text-[#dfa04c]" />
-                <span>Full Name Suggestions (3-Part)</span>
+              <div className="px-3 pt-1.5 pb-1 flex items-center gap-1 text-[10px] font-bold text-purple-800 uppercase tracking-wider">
+                <Sparkles className="w-3 h-3 text-[#dfa04c] shrink-0" />
+                <span>Full Name Suggestions</span>
               </div>
               {fullNameSuggestions.map((item, idx) => {
                 const isSelected = highlightedIndex === idx;
@@ -282,17 +284,14 @@ export default function EthiopianNameAutocomplete({
                     role="option"
                     aria-selected={isSelected}
                     onMouseEnter={() => setHighlightedIndex(idx)}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      handleSelect(item);
-                    }}
+                    onMouseDown={(e) => e.preventDefault()}
                     onClick={() => handleSelect(item)}
-                    className={`px-3.5 py-2.5 flex items-center justify-between cursor-pointer text-sm transition select-none ${
-                      isSelected ? 'bg-purple-100 text-[#7b1fa2] font-bold' : 'hover:bg-purple-100/60'
+                    className={`px-3 py-2 flex items-center justify-between cursor-pointer text-sm transition select-none ${
+                      isSelected ? 'bg-purple-100 text-[#7b1fa2] font-bold' : 'hover:bg-purple-100/60 active:bg-purple-100'
                     }`}
                   >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded uppercase bg-amber-500/15 text-amber-900 border border-amber-300/40 flex-shrink-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded uppercase bg-amber-500/15 text-amber-900 border border-amber-300/40 shrink-0">
                         FULL
                       </span>
                       <div className="min-w-0">
@@ -328,12 +327,9 @@ export default function EthiopianNameAutocomplete({
                   role="option"
                   aria-selected={isSelected}
                   onMouseEnter={() => setHighlightedIndex(adjustedIndex)}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    handleSelect(sug);
-                  }}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => handleSelect(sug)}
-                  className={`px-3.5 py-2.5 flex items-center justify-between cursor-pointer text-sm transition select-none ${themeStyles.itemHover} ${
+                  className={`px-3 py-2 flex items-center justify-between cursor-pointer text-sm transition select-none ${themeStyles.itemHover} ${
                     isSelected ? themeStyles.itemActive : ''
                   }`}
                 >
@@ -384,21 +380,32 @@ export default function EthiopianNameAutocomplete({
               );
             })
           ) : (!fullNameSuggestions || fullNameSuggestions.length === 0) ? (
-            <div className="px-4 py-5 text-center text-xs text-slate-500">
-              <p className="font-medium text-slate-700">No matching name in database</p>
-              {allowManualEntry && (
-                <p className="text-[11px] text-slate-400 mt-1">
-                  You can keep &quot;<span className="text-[#7b1fa2] font-semibold">{query}</span>&quot; — custom Ethiopian names are fully accepted!
-                </p>
+            <div className="px-3.5 py-3 text-center text-xs text-slate-500">
+              <p className="font-medium text-slate-700">Custom name ready</p>
+              {allowManualEntry && query.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setIsOpen(false)}
+                  className="mt-1.5 inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-purple-50 hover:bg-purple-100 text-[#7b1fa2] font-bold text-[11px] transition cursor-pointer"
+                >
+                  <Check className="w-3 h-3" />
+                  <span className="truncate max-w-[200px]">Use &quot;{query.trim()}&quot;</span>
+                </button>
               )}
             </div>
           ) : null}
 
           {/* Footer note informing user that manual entry is always supported */}
           {allowManualEntry && (
-            <div className="px-3.5 py-2 bg-slate-50/80 text-[10px] text-slate-500 flex items-center justify-between border-t border-slate-100">
-              <span>Ethiopian Latin names only</span>
-              <span className="font-mono text-slate-400">Enter / Tab to select</span>
+            <div className="px-3 py-1.5 bg-slate-50/90 text-[10px] text-slate-500 flex items-center justify-between border-t border-slate-100">
+              <span>Manual entry supported</span>
+              <button
+                type="button"
+                onClick={() => setIsOpen(false)}
+                className="font-semibold text-[#7b1fa2] hover:underline cursor-pointer"
+              >
+                Done
+              </button>
             </div>
           )}
         </div>

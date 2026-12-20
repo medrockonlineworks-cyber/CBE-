@@ -140,7 +140,8 @@ export const ACCOUNT_BALANCES_UP_TO_50K: Record<string, number> = {
   "1000719908351": 37114,
   "1000038605104": 42580.5,
   "1000336589413": 36845,
-  "1000476583629": 34250
+  "1000476583629": 34250,
+  "1000589052033": 28450
 };
 
 export const ALL_NEW_REGISTERED_ENTRIES: NewRegisteredAccountEntry[] = [
@@ -1538,6 +1539,17 @@ export const ALL_NEW_REGISTERED_ENTRIES: NewRegisteredAccountEntry[] = [
     "email": "hanna.gebru@gmail.com",
     "balance": 34250,
     "availableBalance": 34250,
+    "accountType": "savings",
+    "bankName": "Commercial Bank of Ethiopia"
+  },
+  {
+    "id": "user_betelhem_esmeye_tesfaw_127",
+    "name": "Betelhem Esmeye Tesfaw",
+    "accountNumber": "1000589052033",
+    "phone": "+251911589052",
+    "email": "betelhem.esmeye@gmail.com",
+    "balance": 28450,
+    "availableBalance": 28450,
     "accountType": "savings",
     "bankName": "Commercial Bank of Ethiopia"
   }
