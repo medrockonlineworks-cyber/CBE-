@@ -1,4 +1,5 @@
 import React, { useRef, useState, useEffect, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import html2canvas from 'html2canvas-pro';
 import QRCode from 'qrcode';
 import { Transaction } from '../types';
@@ -38,7 +39,8 @@ import {
   User,
   ExternalLink,
   ChevronRight,
-  Zap
+  Zap,
+  Star
 } from 'lucide-react';
 import { maskAccountNumber } from '../services/smsService';
 import { PhoneSettingsService } from '../services/phoneSettingsService';
@@ -212,6 +214,10 @@ export default function Receipt({ transaction, onBack }: ReceiptProps) {
   const [flashAnimation, setFlashAnimation] = useState(false);
   const [isIPhone, setIsIPhone] = useState<boolean>(() => PhoneSettingsService.isIPhoneMode() || PhoneSettingsService.isIPhoneDevice() || checkIsIOS());
   const [showIosPhotoPreview, setShowIosPhotoPreview] = useState<boolean>(false);
+  const [showFeedbackModal, setShowFeedbackModal] = useState(false);
+  const [feedbackRating, setFeedbackRating] = useState<number>(0);
+  const [feedbackText, setFeedbackText] = useState('');
+  const [feedbackSubmitted, setFeedbackSubmitted] = useState(false);
 
   useEffect(() => {
     return PhoneSettingsService.subscribe(() => {
@@ -1298,7 +1304,7 @@ export default function Receipt({ transaction, onBack }: ReceiptProps) {
           </div>
         </div>
 
-        {/* 3. STATIC/UNSCROLLEABLE BOTTOM ACTIONS: Receipt, Screenshot, Share, Close */}
+        {/* 3. STATIC/UNSCROLLEABLE BOTTOM ACTIONS: Feedback, Receipt, Share, Close */}
         {!hideUiElements && (
           <div 
             id="cbe-receipt-bottom-actions-container"
@@ -1306,6 +1312,41 @@ export default function Receipt({ transaction, onBack }: ReceiptProps) {
           >
             {/* 3 Action Buttons matching exact app icons */}
             <div className="flex items-center justify-around px-3 text-black">
+              {/* Feedback Button */}
+              <button 
+                type="button"
+                id="btn-action-feedback"
+                onClick={() => {
+                  setFeedbackSubmitted(false);
+                  setShowFeedbackModal(true);
+                }}
+                className="flex items-center gap-2 text-[13.5px] font-medium text-black hover:text-purple-900 transition active:scale-95 cursor-pointer py-1 px-2 rounded-xl"
+                title="Send feedback"
+              >
+                <svg
+                  className="w-[20px] h-[20px] text-black flex-shrink-0"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <defs>
+                    <mask id="cbe-feedback-bubble-mask">
+                      <rect x="0" y="0" width="24" height="24" fill="white" />
+                      {/* 3 dot cutouts inside bubble */}
+                      <circle cx="7.6" cy="11.6" r="1.25" fill="black" />
+                      <circle cx="11.6" cy="11.6" r="1.25" fill="black" />
+                      <circle cx="15.6" cy="11.6" r="1.25" fill="black" />
+                    </mask>
+                  </defs>
+                  <path
+                    fill="currentColor"
+                    mask="url(#cbe-feedback-bubble-mask)"
+                    d="M7.6 6.4 H16.6 A5.2 5.2 0 0 1 16.6 16.8 H4.2 C2.0 16.8 1.2 15.8 1.8 14.5 C2.2 13.6 2.4 13.2 2.4 11.6 A5.2 5.2 0 0 1 7.6 6.4 Z"
+                  />
+                </svg>
+                <span>Feedback</span>
+              </button>
+
               {/* Receipt Button */}
               <button 
                 type="button"
@@ -1339,18 +1380,6 @@ export default function Receipt({ transaction, onBack }: ReceiptProps) {
                   </div>
                 </div>
                 <span>Receipt</span>
-              </button>
-
-              {/* Screenshot Button: takes screenshot of existing receipt */}
-              <button 
-                type="button"
-                id="btn-action-screenshot"
-                onClick={handleScreenshot}
-                className="flex items-center gap-2 text-[13.5px] font-medium text-black hover:text-purple-900 transition active:scale-95 cursor-pointer py-1 px-2 rounded-xl"
-                title="Take screenshot"
-              >
-                <ScreenshotViewfinderIcon className="w-[18px] h-[18px] text-black" strokeWidth={1.8} />
-                <span>Screenshot</span>
               </button>
 
               {/* Share Button */}
@@ -1417,6 +1446,111 @@ export default function Receipt({ transaction, onBack }: ReceiptProps) {
           initialQrCode={customQrCode || txQrSvgDataUri || qrDataUrl}
           onClose={() => setShowDetailedModal(false)} 
         />
+      )}
+
+      {/* Feedback Sheet Modal */}
+      {showFeedbackModal && typeof document !== 'undefined' && createPortal(
+        <div
+          data-html2canvas-ignore="true"
+          data-screenshot-exclude="true"
+          className="fixed inset-0 z-[120] bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in duration-150"
+          onClick={() => setShowFeedbackModal(false)}
+        >
+          <div
+            className="w-full max-w-md bg-white rounded-t-[26px] sm:rounded-3xl p-5 pb-[max(env(safe-area-inset-bottom,0px),20px)] shadow-2xl border border-gray-100 animate-in slide-in-from-bottom-4 duration-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-10 h-1 bg-gray-200 rounded-full mx-auto mb-3 sm:hidden" />
+
+            <div className="flex items-center justify-between mb-3">
+              <div>
+                <h3 className="text-base font-bold text-gray-900">Share Feedback</h3>
+                <p className="text-xs text-gray-500">How was your transfer experience?</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowFeedbackModal(false)}
+                className="p-1.5 rounded-full hover:bg-gray-100 text-gray-400 hover:text-gray-700 transition cursor-pointer"
+                aria-label="Close feedback"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {feedbackSubmitted ? (
+              <div className="py-6 text-center space-y-2">
+                <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto">
+                  <CheckCircle2 className="w-6 h-6" />
+                </div>
+                <p className="text-sm font-bold text-gray-900">Thank you for your feedback!</p>
+                <p className="text-xs text-gray-500">Your rating has been recorded.</p>
+                <button
+                  type="button"
+                  onClick={() => setShowFeedbackModal(false)}
+                  className="mt-3 w-full py-2.5 rounded-xl bg-[#70189F] hover:bg-[#5e1385] text-white font-bold text-xs transition cursor-pointer"
+                >
+                  Done
+                </button>
+              </div>
+            ) : (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  setFeedbackSubmitted(true);
+                  setFeedbackRating(0);
+                  setFeedbackText('');
+                }}
+                className="space-y-4"
+              >
+                <div className="flex items-center justify-center gap-2 py-1">
+                  {[1, 2, 3, 4, 5].map((star) => (
+                    <button
+                      key={star}
+                      type="button"
+                      onClick={() => setFeedbackRating(star)}
+                      aria-label={`Rate ${star} out of 5`}
+                      className="p-1 transition active:scale-90 cursor-pointer"
+                    >
+                      <Star
+                        className={`w-8 h-8 transition-colors ${
+                          star <= feedbackRating
+                            ? 'text-amber-400 fill-amber-400'
+                            : 'text-gray-300'
+                        }`}
+                      />
+                    </button>
+                  ))}
+                </div>
+
+                <textarea
+                  rows={3}
+                  value={feedbackText}
+                  onChange={(e) => setFeedbackText(e.target.value)}
+                  placeholder="Write your comment (optional)..."
+                  className="w-full bg-gray-50 border border-gray-200 focus:border-[#70189F] focus:bg-white rounded-xl px-3.5 py-2.5 text-sm text-gray-900 placeholder:text-gray-400 focus:outline-none resize-none transition"
+                />
+
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowFeedbackModal(false)}
+                    className="flex-1 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold text-xs transition cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    id="btn-submit-feedback"
+                    type="submit"
+                    className="flex-[1.4] py-2.5 rounded-xl bg-[#70189F] hover:bg-[#5e1385] active:scale-[0.98] text-white font-bold text-xs transition cursor-pointer shadow-sm"
+                  >
+                    Submit Feedback
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>,
+        document.body
       )}
 
       {/* iOS Direct Apple Photos Preview & Save Modal */}
